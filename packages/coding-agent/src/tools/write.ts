@@ -1,4 +1,4 @@
-import { mkdir, rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { AgentTool, ToolResult } from "@cletus/agent";
@@ -25,8 +25,13 @@ export function createWriteTool(deps: { policy: PermissionPolicy }): AgentTool {
       await mkdir(dirname(path), { recursive: true });
       // Atomic replace so a crash never leaves a half-written file.
       const temp = join(dirname(path), `.${randomUUID()}.cletus.tmp`);
-      await writeFile(temp, content, "utf8");
-      await rename(temp, path);
+      try {
+        await writeFile(temp, content, "utf8");
+        await rename(temp, path);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
       return {
         content: [
           { type: "text", text: `Wrote ${Buffer.byteLength(content)} bytes to ${path}` },

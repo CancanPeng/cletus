@@ -1,5 +1,11 @@
-import { isAbsolute, matchesGlob, resolve } from "node:path";
-import { realResolve, resolveRead, resolveWrite, type SandboxOptions } from "./sandbox.js";
+import { isAbsolute, matchesGlob, relative, resolve, sep } from "node:path";
+import {
+  isStrictlyInside,
+  realResolve,
+  resolveRead,
+  resolveWrite,
+  type SandboxOptions,
+} from "./sandbox.js";
 
 export type PermissionRequest = {
   toolName: string;
@@ -18,6 +24,7 @@ export type ConfirmFn = (req: PermissionRequest) => Promise<PermissionDecision>;
 export type PermissionSnapshot = {
   allowWrite: string[];
   yolo: boolean;
+  readOnly?: boolean;
   readOnlyRoots: string[];
   sessionPaths: string[];
   sessionCommands: string[];
@@ -31,12 +38,23 @@ export type PermissionSnapshot = {
 const nonInteractiveDeny = (toolName: string): string =>
   `Denied: ${toolName} not covered by inherited grants or permissions rules (approve it in the main session, add a permissions rule via /permissions add in the TUI or cletus permissions add on the CLI, or use --yolo)`;
 
+const READ_ONLY_DENY = "Denied: agent is read-only";
+
 const READ_TOOLS: Record<string, true> = {
   read: true,
   grep: true,
   find: true,
   ls: true,
 };
+
+type AskResult = { allow: boolean; session?: boolean; reason?: string };
+
+function toCheckResult(decision: AskResult): { allow: boolean; reason?: string } {
+  if (decision.allow) return { allow: true };
+  return decision.reason !== undefined
+    ? { allow: false, reason: decision.reason }
+    : { allow: false };
+}
 
 export class PermissionPolicy {
   private readonly sandbox: SandboxOptions;
@@ -66,11 +84,11 @@ export class PermissionPolicy {
      * Callers inheriting should omit those opts to avoid dead arguments.
      */
     inherit?: PermissionSnapshot;
-    /** Child-side constraint (not a grant): deny write/edit/bash outright. */
+    /** Read-only constraint (propagates through snapshots): deny mutating/delegating tools outright. */
     readOnly?: boolean;
   }) {
     const inherited = opts.inherit;
-    this.readOnly = opts.readOnly === true;
+    this.readOnly = opts.readOnly === true || inherited?.readOnly === true;
     this.sandbox = {
       cwd: opts.cwd,
       readOnlyRoots: inherited ? [...inherited.readOnlyRoots] : opts.readOnlyRoots,
@@ -96,6 +114,7 @@ export class PermissionPolicy {
     return {
       allowWrite: [...this.allowWrite],
       yolo: this.yoloMode,
+      readOnly: this.readOnly,
       readOnlyRoots: [...this.sandbox.readOnlyRoots],
       sessionPaths: [...this.sessionPaths],
       sessionCommands: [...this.sessionCommands],
@@ -149,16 +168,39 @@ export class PermissionPolicy {
     if (this.sessionPaths.has(path)) return true;
     const cwd = await realResolve(this.sandbox.cwd);
     for (const pattern of this.allowWrite) {
-      const absolute = isAbsolute(pattern) ? pattern : resolve(cwd, pattern);
+      const absolute = isAbsolute(pattern) ? resolve(pattern) : resolve(cwd, pattern);
       if (matchesGlob(path, absolute)) return true;
-      // The pattern may traverse symlinks; resolve its existing prefix so
-      // glob matching sees the same real paths as the sandbox check.
-      const firstGlob = absolute.search(/[*?[]/);
-      if (firstGlob <= 0) continue;
-      const cut = absolute.lastIndexOf("/", firstGlob);
+      // The pattern may traverse symlinks; resolve its existing static prefix so
+      // glob matching sees the same real paths as the sandbox check, without ever
+      // widening a symlink prefix to cwd itself or an ancestor.
+      const firstGlob = absolute.search(/[*?[{]|[!+@]\(/);
+      if (firstGlob === -1) {
+        try {
+          const resolvedTarget = await realResolve(absolute);
+          if (isStrictlyInside(cwd, resolvedTarget) && resolvedTarget === path) {
+            return true;
+          }
+        } catch {
+          // Ignore unresolvable literal targets (e.g. symlink loops).
+        }
+        continue;
+      }
+      if (firstGlob === 0) continue;
+      const cut = absolute.lastIndexOf(sep, firstGlob);
+      if (cut <= 0) continue;
       const prefix = absolute.slice(0, cut);
-      const resolved = await realResolve(prefix);
-      if (resolved !== prefix && matchesGlob(path, resolved + absolute.slice(cut))) {
+      let resolvedPrefix: string;
+      try {
+        resolvedPrefix = await realResolve(prefix);
+      } catch {
+        continue;
+      }
+      if (
+        resolvedPrefix !== prefix &&
+        isStrictlyInside(cwd, resolvedPrefix) &&
+        isStrictlyInside(resolvedPrefix, path) &&
+        matchesGlob(relative(resolvedPrefix, path), absolute.slice(cut + 1))
+      ) {
         return true;
       }
     }
@@ -169,14 +211,14 @@ export class PermissionPolicy {
     toolName: string,
     args: Record<string, unknown>,
     summary: string,
-  ): Promise<{ allow: boolean; reason?: string }> {
+  ): Promise<AskResult> {
     if (!this.interactive || !this.confirm) {
       return { allow: false, reason: nonInteractiveDeny(toolName) };
     }
     const decision = await this.confirm({ toolName, args, summary });
-    if (decision === "deny") return { allow: false, reason: "Denied by user" };
-    // Callers record session grants in their own per-tool sets.
-    return { allow: true };
+    if (decision === "session") return { allow: true, session: true };
+    if (decision === "allow") return { allow: true, session: false };
+    return { allow: false, reason: "Denied by user" };
   }
 
   async check(
@@ -194,7 +236,7 @@ export class PermissionPolicy {
     }
 
     if (toolName === "write" || toolName === "edit") {
-      if (this.readOnly) return { allow: false, reason: "Denied: agent is read-only" };
+      if (this.readOnly) return { allow: false, reason: READ_ONLY_DENY };
       const input = typeof args["path"] === "string" ? args["path"] : "";
       let resolved: string;
       try {
@@ -211,24 +253,27 @@ export class PermissionPolicy {
         toolName === "write"
           ? `Write ${resolved} (${Buffer.byteLength(String(args["content"] ?? ""))} bytes)`
           : `Edit ${resolved} (${Array.isArray(args["edits"]) ? args["edits"].length : 0} edits)`;
-      if (this.sessionPaths.has(resolved)) return { allow: true };
       const decision = await this.ask(toolName, args, summary);
-      if (decision.allow) this.sessionPaths.add(resolved);
-      return decision;
+      if (decision.allow && decision.session) this.sessionPaths.add(resolved);
+      return toCheckResult(decision);
     }
 
     if (toolName.startsWith("mcp__")) {
+      if (this.readOnly) return { allow: false, reason: READ_ONLY_DENY };
       if (this.yolo) return { allow: true };
       if (this.sessionMcpTools.has(toolName)) return { allow: true };
       if (!this.interactive) {
         return { allow: false, reason: nonInteractiveDeny(toolName) };
       }
       const decision = await this.ask(toolName, args, `MCP tool ${toolName}`);
-      if (decision.allow) this.sessionMcpTools.add(toolName);
-      return decision;
+      if (decision.allow && decision.session) this.sessionMcpTools.add(toolName);
+      return toCheckResult(decision);
     }
 
-    if (toolName === "task") return { allow: true };
+    if (toolName === "task") {
+      if (this.readOnly) return { allow: false, reason: READ_ONLY_DENY };
+      return { allow: true };
+    }
 
     if (toolName === "curl") {
       if (this.yolo) return { allow: true };
@@ -253,8 +298,8 @@ export class PermissionPolicy {
         args,
         headerKeys ? `curl: ${urls}\n${headerKeys}` : `curl: ${urls}`,
       );
-      if (decision.allow) this.sessionCurls.add(requestKey);
-      return decision;
+      if (decision.allow && decision.session) this.sessionCurls.add(requestKey);
+      return toCheckResult(decision);
     }
 
     if (toolName === "web_search") {
@@ -265,12 +310,12 @@ export class PermissionPolicy {
         return { allow: false, reason: nonInteractiveDeny(toolName) };
       }
       const decision = await this.ask(toolName, args, `Web search: ${query}`);
-      if (decision.allow) this.sessionSearches.add(query);
-      return decision;
+      if (decision.allow && decision.session) this.sessionSearches.add(query);
+      return toCheckResult(decision);
     }
 
     if (toolName === "bash") {
-      if (this.readOnly) return { allow: false, reason: "Denied: agent is read-only" };
+      if (this.readOnly) return { allow: false, reason: READ_ONLY_DENY };
       if (this.yolo) return { allow: true };
       const command = String(args["command"] ?? "");
       if (this.sessionCommands.has(command)) return { allow: true };
@@ -278,19 +323,20 @@ export class PermissionPolicy {
         return { allow: false, reason: nonInteractiveDeny(toolName) };
       }
       const decision = await this.ask(toolName, args, command);
-      if (decision.allow) this.sessionCommands.add(command);
-      return decision;
+      if (decision.allow && decision.session) this.sessionCommands.add(command);
+      return toCheckResult(decision);
     }
 
     if (this.extraTools.has(toolName)) {
+      if (this.readOnly) return { allow: false, reason: READ_ONLY_DENY };
       if (this.yolo) return { allow: true };
       if (this.sessionExtraTools.has(toolName)) return { allow: true };
       if (!this.interactive) {
         return { allow: false, reason: nonInteractiveDeny(toolName) };
       }
       const decision = await this.ask(toolName, args, `Extension tool ${toolName}`);
-      if (decision.allow) this.sessionExtraTools.add(toolName);
-      return decision;
+      if (decision.allow && decision.session) this.sessionExtraTools.add(toolName);
+      return toCheckResult(decision);
     }
 
     return { allow: false, reason: `Unknown tool: ${toolName}` };

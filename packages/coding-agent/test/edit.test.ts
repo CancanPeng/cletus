@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { toolContentText } from "@cletus/ai";
 import { PermissionPolicy } from "../src/permissions/policy.js";
 import { createEditTool } from "../src/tools/edit.js";
@@ -76,5 +76,65 @@ describe("edit tool", () => {
     );
     expect(missing.isError).toBe(true);
     expect(toolContentText(missing.content)).toContain("not found");
+  });
+
+  it("rejects editing workspace root itself", async () => {
+    const cwd = await temp();
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: ["**"],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createEditTool({ policy });
+    await expect(
+      tool.execute({ path: ".", edits: [{ oldText: "a", newText: "b" }] }, context(cwd)),
+    ).rejects.toThrow("workspace root");
+  });
+
+  it("cleans up temp files if chmod or rename fails during atomic replace", async () => {
+    const cwd = await temp();
+    const filePath = join(cwd, "file.txt");
+    await writeFile(filePath, "hello\n", "utf8");
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+
+    let sawTempOnDisk = false;
+    vi.resetModules();
+    vi.doMock("node:fs/promises", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs/promises")>();
+      return {
+        ...actual,
+        rename: async (oldPath: Parameters<typeof actual.rename>[0], _newPath: Parameters<typeof actual.rename>[1]) => {
+          const entries = await actual.readdir(cwd);
+          sawTempOnDisk = entries.some((entry) => String(oldPath).endsWith(entry) && entry.endsWith(".cletus.tmp"));
+          throw new Error("simulated rename failure");
+        },
+      };
+    });
+    try {
+      const { createEditTool: createMockedEditTool } = await import("../src/tools/edit.js");
+      const tool = createMockedEditTool({ policy });
+      await expect(
+        tool.execute(
+          { path: "file.txt", edits: [{ oldText: "hello", newText: "world" }] },
+          context(cwd),
+        ),
+      ).rejects.toThrow("simulated rename failure");
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.resetModules();
+    }
+
+    expect(sawTempOnDisk).toBe(true);
+    const entries = await readdir(cwd);
+    expect(entries.filter((e) => e.endsWith(".cletus.tmp"))).toEqual([]);
+    expect(await readFile(filePath, "utf8")).toBe("hello\n");
   });
 });

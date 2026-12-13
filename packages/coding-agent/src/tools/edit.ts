@@ -1,4 +1,4 @@
-import { chmod, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { createTwoFilesPatch } from "diff";
@@ -112,9 +112,14 @@ export function createEditTool(deps: { policy: PermissionPolicy }): AgentTool {
         };
       }
       const temp = join(dirname(path), `.${randomUUID()}.cletus.tmp`);
-      await writeFile(temp, updated, "utf8");
-      await chmod(temp, info.mode);
-      await rename(temp, path);
+      try {
+        await writeFile(temp, updated, "utf8");
+        await chmod(temp, info.mode);
+        await rename(temp, path);
+      } catch (error) {
+        await unlink(temp).catch(() => {});
+        throw error;
+      }
 
       const diff = createTwoFilesPatch(path, path, original, updated, "before", "after");
       return {

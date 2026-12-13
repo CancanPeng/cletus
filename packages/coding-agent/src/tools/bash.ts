@@ -1,11 +1,23 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { resolve as resolvePath } from "node:path";
 import type { AgentTool, ToolResult } from "@cletus/agent";
 import type { PermissionPolicy } from "../permissions/policy.js";
+import { isStrictlyInside, realResolve } from "../permissions/sandbox.js";
 import { truncateTail } from "./truncate.js";
+
+function sanitizeToolCallId(toolCallId: string): string {
+  const cleaned = toolCallId
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/\.{2,}/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^[._-]+|[._-]+$/g, "")
+    .slice(0, 128);
+  return cleaned || randomUUID();
+}
 
 function signalNumber(signal: NodeJS.Signals | null): number {
   if (!signal) return 1;
@@ -133,11 +145,18 @@ export function createBashTool(deps: {
           void (async () => {
             let text = truncated.text;
             if (truncated.truncated) {
-              const logPath = join(deps.home, "tmp", `bash-${ctx.toolCallId}.log`);
+              const tmpDir = resolvePath(deps.home, "tmp");
               try {
-                await mkdir(join(deps.home, "tmp"), { recursive: true });
-                await writeFile(logPath, output, "utf8");
-                text += `\nFull output: ${logPath}`;
+                await mkdir(tmpDir, { recursive: true });
+                const realTmpDir = await realResolve(tmpDir);
+                const safeId = sanitizeToolCallId(String(ctx.toolCallId ?? ""));
+                const candidatePath = resolvePath(realTmpDir, `bash-${safeId}.log`);
+                const realLogPath = await realResolve(candidatePath);
+                if (!isStrictlyInside(realTmpDir, realLogPath)) {
+                  throw new Error(`Log path outside tmp directory: ${realLogPath}`);
+                }
+                await writeFile(realLogPath, output, "utf8");
+                text += `\nFull output: ${realLogPath}`;
               } catch {
                 // Best effort: the truncated output is still returned.
               }
