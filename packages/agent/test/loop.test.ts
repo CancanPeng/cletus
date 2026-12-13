@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   AssistantEventStream,
   assistantMessage,
+  errorStream,
+  toolContentText,
   type AssistantMessage,
+  type AssistantStreamEvent,
   type LlmContext,
   type Model,
   type StreamFn,
@@ -536,5 +539,362 @@ describe("runAgentLoop", () => {
     expect(end?.type).toBe("agent_end");
     if (end?.type !== "agent_end") return;
     expect(end.messages[end.messages.length - 1]?.role).toBe("assistant");
+  });
+
+  it("does not execute truncated tool calls when stopReason is length (H24)", async () => {
+    let executed = false;
+    let calls = 0;
+    const tool: AgentTool = {
+      name: "write",
+      description: "write",
+      parameters: { type: "object", properties: { path: { type: "string" } } },
+      execute: async () => {
+        executed = true;
+        return { content: [{ type: "text", text: "wrote" }] };
+      },
+    };
+    const events: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "write a huge file" }],
+      { systemPrompt: "s", messages: [], tools: [tool] },
+      {
+        model,
+        streamFn: () => {
+          calls += 1;
+          return fakeStream(
+            assistantMessage(
+              model,
+              [
+                {
+                  type: "toolCall",
+                  id: "call_trunc",
+                  name: "write",
+                  arguments: {},
+                  parseError: "Invalid tool call JSON: unexpected end",
+                },
+              ],
+              "length",
+            ),
+          );
+        },
+        tools: [tool],
+        convertToLlm: (messages) =>
+          messages.filter((message) => message.role !== "custom") as never,
+      },
+      async (event) => {
+        events.push(event);
+      },
+      new AbortController().signal,
+    );
+
+    expect(calls).toBe(1);
+    expect(executed).toBe(false);
+    expect(events.some((event) => event.type === "tool_execution_start")).toBe(false);
+    const end = events.find((event) => event.type === "agent_end");
+    expect(end?.type).toBe("agent_end");
+    if (end?.type !== "agent_end") return;
+    const toolResults = end.messages.filter((m) => m.role === "toolResult");
+    expect(toolResults).toHaveLength(1);
+    expect(toolResults[0]?.isError).toBe(true);
+    expect(toolContentText(toolResults[0]?.content ?? [])).toContain("max_tokens");
+  });
+
+  it("guarantees paired message_start and message_end across all error paths (H27)", async () => {
+    const assertPaired = (events: AgentEvent[]): void => {
+      let depth = 0;
+      let starts = 0;
+      let ends = 0;
+      for (const event of events) {
+        if (event.type === "message_start") {
+          depth += 1;
+          starts += 1;
+          expect(depth).toBe(1);
+        } else if (event.type === "message_end") {
+          depth -= 1;
+          ends += 1;
+          expect(depth).toBe(0);
+        } else if (event.type === "message_update") {
+          expect(depth).toBe(1);
+        }
+      }
+      expect(starts).toBe(ends);
+      // At least user prompt + error assistant message.
+      expect(starts).toBeGreaterThanOrEqual(2);
+    };
+
+    // 1. streamFn throws synchronously
+    const syncThrowEvents: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "go" }],
+      { systemPrompt: "s", messages: [], tools: [] },
+      {
+        model,
+        streamFn: () => {
+          throw new Error("sync boom");
+        },
+        tools: [],
+        convertToLlm: (m) => m as never,
+      },
+      async (e) => {
+        syncThrowEvents.push(e);
+      },
+      new AbortController().signal,
+    );
+    assertPaired(syncThrowEvents);
+
+    // 2. convertToLlm throws
+    const convertThrowEvents: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "go" }],
+      { systemPrompt: "s", messages: [], tools: [] },
+      {
+        model,
+        streamFn: () => fakeStream(final("never")),
+        tools: [],
+        convertToLlm: () => {
+          throw new Error("convert boom");
+        },
+      },
+      async (e) => {
+        convertThrowEvents.push(e);
+      },
+      new AbortController().signal,
+    );
+    assertPaired(convertThrowEvents);
+
+    // 3. getApiKey throws
+    const keyThrowEvents: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "go" }],
+      { systemPrompt: "s", messages: [], tools: [] },
+      {
+        model,
+        streamFn: () => fakeStream(final("never")),
+        getApiKey: () => {
+          throw new Error("key boom");
+        },
+        tools: [],
+        convertToLlm: (m) => m as never,
+      },
+      async (e) => {
+        keyThrowEvents.push(e);
+      },
+      new AbortController().signal,
+    );
+    assertPaired(keyThrowEvents);
+
+    // 4. errorStream emits error without start (e.g. missing API key)
+    const earlyErrorEvents: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "go" }],
+      { systemPrompt: "s", messages: [], tools: [] },
+      {
+        model,
+        streamFn: () =>
+          errorStream(assistantMessage(model, [], "error", undefined, "missing key"), "missing key"),
+        tools: [],
+        convertToLlm: (m) => m as never,
+      },
+      async (e) => {
+        earlyErrorEvents.push(e);
+      },
+      new AbortController().signal,
+    );
+    assertPaired(earlyErrorEvents);
+
+    // 5. Async iterable stream throws mid-stream after emitting start
+    const midThrowEvents: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "go" }],
+      { systemPrompt: "s", messages: [], tools: [] },
+      {
+        model,
+        streamFn: () => {
+          const fakeIterable: AsyncIterable<AssistantStreamEvent> = {
+            async *[Symbol.asyncIterator]() {
+              yield { type: "start", partial: assistantMessage(model, [], "stop") };
+              yield { type: "text_delta", delta: "half" };
+              throw new Error("socket died");
+            },
+          };
+          return fakeIterable as unknown as AssistantEventStream;
+        },
+        tools: [],
+        convertToLlm: (m) => m as never,
+      },
+      async (e) => {
+        midThrowEvents.push(e);
+      },
+      new AbortController().signal,
+    );
+    assertPaired(midThrowEvents);
+  });
+
+  it("breaks cleanly on mid-flight and pre-turn abort without synthetic messages or unpaired turn_end (H28)", async () => {
+    // Pre-turn abort
+    const preController = new AbortController();
+    preController.abort();
+    let preCalls = 0;
+    const preEvents: AgentEvent[] = [];
+    await runAgentLoop(
+      [{ text: "hello" }],
+      { systemPrompt: "s", messages: [], tools: [] },
+      {
+        model,
+        streamFn: () => {
+          preCalls += 1;
+          return fakeStream(final("should not run"));
+        },
+        tools: [],
+        convertToLlm: (m) => m as never,
+      },
+      async (e) => {
+        preEvents.push(e);
+      },
+      preController.signal,
+    );
+    expect(preCalls).toBe(0);
+    expect(preEvents.filter((e) => e.type === "turn_start")).toHaveLength(0);
+    expect(preEvents.filter((e) => e.type === "turn_end")).toHaveLength(0);
+    const preEnd = preEvents.find((e) => e.type === "agent_end");
+    expect(preEnd?.type).toBe("agent_end");
+    if (preEnd?.type === "agent_end") {
+      expect(preEnd.messages.some((m) => m.role === "assistant")).toBe(false);
+    }
+
+    // Mid-flight tool abort: turn_start === turn_end === 1, no synthetic empty assistant message,
+    // and queued steering/followUp are not drained.
+    const midController = new AbortController();
+    const midEvents: AgentEvent[] = [];
+    let drainedSteering = 0;
+    let drainedFollowUp = 0;
+    const tool: AgentTool = {
+      name: "slow",
+      description: "slow",
+      parameters: { type: "object", properties: {} },
+      execute: async () => {
+        midController.abort();
+        return { content: [{ type: "text", text: "partial" }] };
+      },
+    };
+    await runAgentLoop(
+      [{ text: "go" }],
+      { systemPrompt: "s", messages: [], tools: [tool] },
+      {
+        model,
+        streamFn: () =>
+          fakeStream(
+            assistantMessage(
+              model,
+              [{ type: "toolCall", id: "c1", name: "slow", arguments: {} }],
+              "toolUse",
+            ),
+          ),
+        tools: [tool],
+        convertToLlm: (m) => m as never,
+        drainSteering: () => {
+          drainedSteering += 1;
+          return [];
+        },
+        drainFollowUp: () => {
+          drainedFollowUp += 1;
+          return [];
+        },
+      },
+      async (e) => {
+        midEvents.push(e);
+      },
+      midController.signal,
+    );
+    expect(midEvents.filter((e) => e.type === "turn_start")).toHaveLength(1);
+    expect(midEvents.filter((e) => e.type === "turn_end")).toHaveLength(1);
+    expect(drainedSteering).toBe(0);
+    expect(drainedFollowUp).toBe(0);
+  });
+
+  it("drains followUp only when calls and steering are empty, ignores late onUpdate, and propagates signal (H28, H29)", async () => {
+    const controller = new AbortController();
+    let seenPrepareSignal: AbortSignal | undefined;
+    let seenBeforeSignal: AbortSignal | undefined;
+    let lateOnUpdate: ((partial: { content: { type: "text"; text: string }[] }) => void) | undefined;
+
+    const tool: AgentTool = {
+      name: "ping",
+      description: "ping",
+      parameters: { type: "object", properties: {} },
+      execute: async (_params, ctx) => {
+        ctx.onUpdate({ content: [{ type: "text", text: "in-flight" }] });
+        lateOnUpdate = ctx.onUpdate;
+        return { content: [{ type: "text", text: "pong" }] };
+      },
+    };
+
+    const steeringQueue = [{ text: "steer-now" }];
+    const followUpQueue = [{ text: "after-all" }];
+    let turn = 0;
+    const seenUserHistoryPerTurn: string[][] = [];
+    const events: AgentEvent[] = [];
+
+    await runAgentLoop(
+      [{ text: "start" }],
+      { systemPrompt: "s", messages: [], tools: [tool] },
+      {
+        model,
+        tools: [tool],
+        convertToLlm: (m) => m as never,
+        prepareRequest: async (ctx) => {
+          seenPrepareSignal = ctx.signal;
+          seenUserHistoryPerTurn.push(
+            ctx.messages.filter((m) => m.role === "user").map((m) => m.content),
+          );
+        },
+        beforeToolCall: async (_call, _args, signal) => {
+          seenBeforeSignal = signal;
+        },
+        streamFn: () => {
+          turn += 1;
+          if (turn === 1) {
+            return fakeStream(
+              assistantMessage(
+                model,
+                [{ type: "toolCall", id: "c1", name: "ping", arguments: {} }],
+                "toolUse",
+              ),
+            );
+          }
+          if (turn === 2) {
+            // Even when turn 2 has no tool calls, steeringQueue was drained on turn 1;
+            // now turn 2 ends with no calls and no steering, so followUp drains for turn 3.
+            return fakeStream(final("handled steer"));
+          }
+          return fakeStream(final("handled followUp"));
+        },
+        drainSteering: () => steeringQueue.splice(0),
+        drainFollowUp: () => followUpQueue.splice(0, 1),
+      },
+      async (e) => {
+        events.push(e);
+        if (e.type === "tool_execution_end") {
+          // Simulate a stray post-completion onUpdate firing after tool_execution_end.
+          lateOnUpdate?.({ content: [{ type: "text", text: "late-ghost" }] });
+        }
+      },
+      controller.signal,
+    );
+
+    expect(seenPrepareSignal).toBe(controller.signal);
+    expect(seenBeforeSignal).toBe(controller.signal);
+    // Turn 1: ["start"]; Turn 2 (after tool + steering, followUp NOT drained yet): ["start", "steer-now"];
+    // Turn 3 (after calls===0 && steering===0): ["start", "steer-now", "after-all"].
+    expect(seenUserHistoryPerTurn).toEqual([
+      ["start"],
+      ["start", "steer-now"],
+      ["start", "steer-now", "after-all"],
+    ]);
+    const updates = events.filter((e) => e.type === "tool_execution_update");
+    expect(updates).toHaveLength(1);
+    expect(
+      updates[0]?.type === "tool_execution_update" && toolContentText(updates[0].partial.content),
+    ).toBe("in-flight");
   });
 });

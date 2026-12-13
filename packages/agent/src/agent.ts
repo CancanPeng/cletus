@@ -129,14 +129,28 @@ export class Agent {
 
   private async run(prompts: PromptInput[]): Promise<void> {
     this.running = true;
-    this.controller = new AbortController();
+    const controller = new AbortController();
+    this.controller = controller;
     if (this.abortRequested) {
-      this.controller.abort();
+      controller.abort();
       this.abortRequested = false;
     }
     const idle = Promise.withResolvers<void>();
     this.idle = idle.promise;
     this.resolveIdle = idle.resolve;
+    let settled = false;
+    const finishRun = (): void => {
+      if (settled) return;
+      settled = true;
+      if (this.controller === controller) {
+        this.running = false;
+        this.controller = undefined;
+      }
+      if (this.resolveIdle === idle.resolve) {
+        this.resolveIdle = undefined;
+      }
+      idle.resolve();
+    };
     try {
       await runAgentLoop(
         prompts,
@@ -177,15 +191,16 @@ export class Agent {
           drainFollowUp: () => this.followUps.splice(0, 1),
         },
         (event) => {
-          if (event.type === "agent_end") this.messages = [...event.messages];
+          if (event.type === "agent_end") {
+            this.messages = [...event.messages];
+            finishRun();
+          }
           return this.emit(event);
         },
-        this.controller.signal,
+        controller.signal,
       );
     } finally {
-      this.running = false;
-      this.resolveIdle?.();
-      this.resolveIdle = undefined;
+      finishRun();
     }
   }
 }

@@ -372,3 +372,206 @@ describe("streamOpenAI tool result images", () => {
     expect(messages.map((m) => m["role"])).toEqual(["system", "assistant", "tool"]);
   });
 });
+
+describe("streamOpenAI protocol hardening (H21, H24, H26)", () => {
+  it("omits tools when empty and maps thinkingLevel to reasoning_effort only when supportsThinking (H21, H26)", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const port = await listen((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", () => {
+        bodies.push(JSON.parse(raw) as Record<string, unknown>);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n');
+        res.end("data: [DONE]\n\n");
+      });
+    });
+    const base = { ...model, baseUrl: `http://127.0.0.1:${port}/v1` };
+    await collect(
+      streamOpenAI(
+        { ...base, supportsThinking: false },
+        { systemPrompt: "s", messages: [], tools: [] },
+        { apiKey: "test", thinkingLevel: "high" },
+      ),
+    );
+    await collect(
+      streamOpenAI(
+        { ...base, supportsThinking: true },
+        {
+          systemPrompt: "s",
+          messages: [],
+          tools: [{ name: "read", description: "read", parameters: { type: "object" } }],
+        },
+        { apiKey: "test", thinkingLevel: "medium" },
+      ),
+    );
+    await collect(
+      streamOpenAI(
+        { ...base, supportsThinking: true, thinkingLevel: "off" },
+        { systemPrompt: "s", messages: [], tools: [] },
+        { apiKey: "test" },
+      ),
+    );
+    expect("tools" in (bodies[0] ?? {})).toBe(false);
+    expect("reasoning_effort" in (bodies[0] ?? {})).toBe(false);
+    expect(Array.isArray(bodies[1]?.["tools"])).toBe(true);
+    expect(bodies[1]?.["reasoning_effort"]).toBe("medium");
+    expect("reasoning_effort" in (bodies[2] ?? {})).toBe(false);
+  });
+
+  it("sets parseError on array, primitive, or invalid tool call JSON instead of __raw (H24)", async () => {
+    const port = await listen((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"a","arguments":"[1,2]"}},{"index":1,"id":"c2","function":{"name":"b","arguments":"42"}},{"index":2,"id":"c3","function":{"name":"c","arguments":"{\\"k\\":"}}]},"finish_reason":"tool_calls"}]}\n\n',
+        );
+        res.end("data: [DONE]\n\n");
+      });
+    });
+    const events = await collect(
+      streamOpenAI(
+        { ...model, baseUrl: `http://127.0.0.1:${port}/v1` },
+        { systemPrompt: "s", messages: [], tools: [] },
+        { apiKey: "test" },
+      ),
+    );
+    const done = events.find((e) => e.type === "done");
+    expect(done?.type).toBe("done");
+    if (done?.type !== "done") return;
+    const calls = done.message.content.filter((b) => b.type === "toolCall");
+    expect(calls).toHaveLength(3);
+    for (const call of calls) {
+      if (call.type !== "toolCall") continue;
+      expect(call.arguments).toEqual({});
+      expect("__raw" in call.arguments).toBe(false);
+      expect(call.parseError).toBeTruthy();
+    }
+    expect(calls[0]?.type === "toolCall" && calls[0].parseError).toContain("array");
+    expect(calls[1]?.type === "toolCall" && calls[1].parseError).toContain("number");
+    expect(calls[2]?.type === "toolCall" && calls[2].parseError).toContain("Invalid tool call JSON");
+  });
+
+  it("checks finishReason before finalizing tool calls, flushes pending deltas, preserves cacheRead, and ignores non-object SSE JSON", async () => {
+    let reqNum = 0;
+    const port = await listen((req, res) => {
+      reqNum += 1;
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (reqNum === 1) {
+          // Missing finish_reason with an in-progress tool call must NOT emit toolcall_end.
+          res.write(
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":"{\\"path\\":\\"a\\"}"}}]},"finish_reason":null}]}\n\n',
+          );
+          res.end("data: [DONE]\n\n");
+        } else {
+          res.write("data: null\n\n");
+          res.write("data: [1,2]\n\n");
+          res.write('data: "ignored"\n\n');
+          // Tool call without an id so entry.started stays false until finalization; pending args must flush.
+          res.write(
+            'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\\"path\\":\\"b.txt\\"}"}}]},"finish_reason":null}],"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":60}}}\n\n',
+          );
+          // Subsequent usage chunk omits prompt_tokens_details; cacheRead must be preserved.
+          res.write(
+            'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}\n\n',
+          );
+          res.end("data: [DONE]\n\n");
+        }
+      });
+    });
+    const base = { ...model, baseUrl: `http://127.0.0.1:${port}/v1` };
+
+    const missingFinish = await collect(
+      streamOpenAI(base, { systemPrompt: "s", messages: [], tools: [] }, { apiKey: "test" }),
+    );
+    expect(missingFinish.some((e) => e.type === "toolcall_end")).toBe(false);
+    expect(missingFinish.some((e) => e.type === "error")).toBe(true);
+
+    const flushed = await collect(
+      streamOpenAI(base, { systemPrompt: "s", messages: [], tools: [] }, { apiKey: "test" }),
+    );
+    const startIdx = flushed.findIndex((e) => e.type === "toolcall_start");
+    const deltaIdx = flushed.findIndex((e) => e.type === "toolcall_delta");
+    const endIdx = flushed.findIndex((e) => e.type === "toolcall_end");
+    expect(startIdx).toBeGreaterThanOrEqual(0);
+    expect(deltaIdx).toBeGreaterThan(startIdx);
+    expect(endIdx).toBeGreaterThan(deltaIdx);
+    const done = flushed.find((e) => e.type === "done");
+    expect(done?.type).toBe("done");
+    if (done?.type === "done") {
+      expect(done.message.usage).toEqual({
+        input: 100,
+        output: 20,
+        cacheRead: 60,
+        cacheWrite: 0,
+        totalTokens: 120,
+      });
+    }
+  });
+
+  it("retries transient fetch network errors, enforces idleTimeoutMs, and aborts socket on early break (H26)", async () => {
+    let attempts = 0;
+    let serverClosed = false;
+    const port = await listen((req, res) => {
+      attempts += 1;
+      if (attempts === 1) {
+        req.socket.destroy();
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        if (attempts === 2) {
+          res.write('data: {"choices":[{"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\n');
+          res.end("data: [DONE]\n\n");
+          return;
+        }
+        res.write('data: {"choices":[{"delta":{"content":"chunk"},"finish_reason":null}]}\n\n');
+        if (attempts === 4) {
+          res.on("close", () => {
+            serverClosed = true;
+          });
+        }
+      });
+    });
+    const base = { ...model, baseUrl: `http://127.0.0.1:${port}/v1` };
+
+    // Attempt 1 destroys socket, attempt 2 succeeds.
+    const recovered = await collect(
+      streamOpenAI(base, { systemPrompt: "s", messages: [], tools: [] }, { apiKey: "test" }),
+    );
+    expect(attempts).toBe(2);
+    expect(recovered.some((e) => e.type === "done")).toBe(true);
+
+    // Attempt 3 stalls -> idle timeout fails with stopReason === "error".
+    const timedOut = await collect(
+      streamOpenAI(
+        base,
+        { systemPrompt: "s", messages: [], tools: [] },
+        { apiKey: "test", idleTimeoutMs: 60 },
+      ),
+    );
+    const err = timedOut.find((e) => e.type === "error");
+    expect(err?.type).toBe("error");
+    if (err?.type === "error") {
+      expect(err.message.stopReason).toBe("error");
+      expect(err.error).toContain("timed out");
+    }
+
+    // Attempt 4 consumer breaks early -> onClose aborts underlying HTTP request.
+    const stream = streamOpenAI(
+      base,
+      { systemPrompt: "s", messages: [], tools: [] },
+      { apiKey: "test", idleTimeoutMs: 5_000 },
+    );
+    for await (const event of stream) {
+      if (event.type === "text_delta") break;
+    }
+    expect((await stream.result()).stopReason).toBe("aborted");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(serverClosed).toBe(true);
+  });
+});

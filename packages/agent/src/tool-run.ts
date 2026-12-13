@@ -28,17 +28,27 @@ export async function runToolCall(
     }
   }
 
+  // Reject malformed tool-call JSON after the permission hook so blocked calls
+  // are still audited before failing on parse or schema validation.
+  if (call.parseError) {
+    return errorResult(`Invalid arguments for ${call.name}: ${call.parseError}`);
+  }
+
   // Validate only after the permission hook: blocked calls must be denied
   // and audited even when the model sends malformed arguments.
   const validation = validateArgs(tool.parameters, call.arguments, call.name);
   if (!validation.ok) return errorResult(validation.message);
 
+  if (ctx.signal.aborted) {
+    return errorResult(`Tool ${call.name} aborted`);
+  }
+
   let result: ToolResult;
   try {
     result = await tool.execute(call.arguments, ctx);
   } catch (error) {
-    const aborted = ctx.signal.aborted ||
-      (error instanceof Error && error.name === "AbortError");
+    const aborted =
+      ctx.signal.aborted || (error instanceof Error && error.name === "AbortError");
     return errorResult(
       aborted
         ? `Tool ${call.name} aborted`

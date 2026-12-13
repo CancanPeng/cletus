@@ -79,4 +79,34 @@ describe("validateArgs", () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.message).toContain("ctx");
   });
+
+  it("allows distinct schemas sharing the same $id without Ajv collisions (H30)", () => {
+    const first = {
+      $id: "https://example.com/shared-tool-schema",
+      type: "object",
+      properties: { alpha: { type: "string" } },
+      required: ["alpha"],
+    };
+    const second = {
+      $id: "https://example.com/shared-tool-schema",
+      type: "object",
+      properties: { beta: { type: "number" } },
+      required: ["beta"],
+    };
+    expect(validateArgs(first, { alpha: "ok" }, "tool_a")).toEqual({ ok: true });
+    expect(validateArgs(second, { beta: 42 }, "tool_b")).toEqual({ ok: true });
+    expect(validateArgs(second, { alpha: "wrong" }, "tool_b").ok).toBe(false);
+    expect(validateArgs(first, { alpha: "still-ok" }, "tool_a")).toEqual({ ok: true });
+  });
+
+  it("catches circular or non-serializable schemas inside validateArgs (H30)", () => {
+    const circular: Record<string, unknown> = { type: "object" };
+    circular["self"] = circular;
+    const result = validateArgs(circular, {}, "bad_schema_tool");
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.message).toContain("bad_schema_tool");
+      expect(result.message).toContain("schema error");
+    }
+  });
 });

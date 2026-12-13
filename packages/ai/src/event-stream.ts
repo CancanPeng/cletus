@@ -19,12 +19,15 @@ export class AssistantEventStream implements AsyncIterable<AssistantStreamEvent>
   private readonly queue: AssistantStreamEvent[] = [];
   private readonly waiters: Waiter[] = [];
   private closed = false;
+  private closeNotified = false;
   private finalMessage: AssistantMessage | undefined;
   private partialMessage: AssistantMessage | undefined;
   private readonly resultPromise: Promise<AssistantMessage>;
   private resolveResult!: (message: AssistantMessage) => void;
+  private readonly onClose: (() => void) | undefined;
 
-  constructor() {
+  constructor(onClose?: () => void) {
+    this.onClose = onClose;
     const { promise, resolve } = Promise.withResolvers<AssistantMessage>();
     this.resultPromise = promise;
     this.resolveResult = resolve;
@@ -77,8 +80,17 @@ export class AssistantEventStream implements AsyncIterable<AssistantStreamEvent>
       },
       return: () => {
         this.closed = true;
+        this.queue.length = 0;
         for (const waiter of this.waiters.splice(0)) {
           waiter({ value: undefined, done: true });
+        }
+        if (!this.closeNotified) {
+          this.closeNotified = true;
+          try {
+            this.onClose?.();
+          } catch {
+            // Ignore cleanup errors from onClose.
+          }
         }
         // Early consumer exit must still settle result() waiters.
         const aborted: AssistantMessage = {

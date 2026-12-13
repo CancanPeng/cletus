@@ -6,13 +6,19 @@ export type ImageAttachment = { mediaType: "image/png" | "image/jpeg"; path: str
 export type ImageContent = { type: "image"; mediaType: "image/png" | "image/jpeg"; path: string };
 export type ToolContent = TextContent | ImageContent;
 export type ThinkingContent = { type: "thinking"; thinking: string; signature?: string };
+export type RedactedThinkingContent = { type: "redacted_thinking"; data: string };
 export type ToolCallContent = {
   type: "toolCall";
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  parseError?: string;
 };
-export type AssistantContent = TextContent | ThinkingContent | ToolCallContent;
+export type AssistantContent =
+  | TextContent
+  | ThinkingContent
+  | RedactedThinkingContent
+  | ToolCallContent;
 
 export type Usage = {
   /**
@@ -97,6 +103,10 @@ export type StreamOptions = {
   maxTokens?: number;
   temperature?: number;
   thinkingLevel?: ThinkingLevel;
+  /** Connect + response headers timeout in milliseconds (default 60_000). */
+  timeoutMs?: number;
+  /** Idle timeout between SSE chunks in milliseconds (default 120_000). */
+  idleTimeoutMs?: number;
 };
 
 export function emptyUsage(): Usage {

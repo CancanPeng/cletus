@@ -7,7 +7,7 @@ import {
   type StreamFn,
 } from "@cletus/ai";
 import { Agent } from "../src/agent.js";
-import type { AgentTool } from "../src/types.js";
+import type { AgentEvent, AgentTool } from "../src/types.js";
 
 const model: Model = {
   provider: "openai",
@@ -26,13 +26,79 @@ const okStream: StreamFn = () => {
 };
 
 describe("Agent", () => {
-  it("honors abort() issued before the first prompt", async () => {
-    const agent = new Agent({ model, streamFn: okStream });
+  it("honors abort() issued before the first prompt without emitting synthetic messages or unpaired turn_end (H28)", async () => {
+    let calls = 0;
+    const events: AgentEvent[] = [];
+    const agent = new Agent({
+      model,
+      streamFn: (m, ctx, opts) => {
+        calls += 1;
+        return okStream(m, ctx, opts);
+      },
+    });
+    agent.subscribe((e) => {
+      events.push(e);
+    });
     agent.abort();
     await agent.prompt("hello");
-    const last = agent.state.messages[agent.state.messages.length - 1];
-    expect(last?.role).toBe("assistant");
-    if (last?.role === "assistant") expect(last.stopReason).toBe("aborted");
+    expect(calls).toBe(0);
+    expect(events.some((e) => e.type === "turn_start")).toBe(false);
+    expect(events.some((e) => e.type === "turn_end")).toBe(false);
+    expect(agent.state.messages).toHaveLength(1);
+    expect(agent.state.messages[0]?.role).toBe("user");
+  });
+
+  it("clears controller after a run so post-run idle abort() is honored by the next run", async () => {
+    let calls = 0;
+    const agent = new Agent({
+      model,
+      streamFn: (m, ctx, opts) => {
+        calls += 1;
+        return okStream(m, ctx, opts);
+      },
+    });
+    await agent.prompt("first");
+    expect(calls).toBe(1);
+
+    // Abort while idle after run 1 must carry into run 2.
+    agent.abort();
+    await agent.prompt("second");
+    expect(calls).toBe(1);
+
+    // Run 3 runs normally once the pending abort has been consumed.
+    await agent.prompt("third");
+    expect(calls).toBe(2);
+  });
+
+  it("settles running and waitForIdle before dispatching agent_end so listeners can waitForIdle or prompt", async () => {
+    let isStreamingDuringEnd: boolean | undefined;
+    let waitForIdleResolved = false;
+    let chained = false;
+    let calls = 0;
+    const agent = new Agent({
+      model,
+      streamFn: (m, ctx, opts) => {
+        calls += 1;
+        return okStream(m, ctx, opts);
+      },
+    });
+    agent.subscribe(async (event) => {
+      if (event.type !== "agent_end" || chained) return;
+      chained = true;
+      isStreamingDuringEnd = agent.state.isStreaming;
+      await agent.waitForIdle();
+      waitForIdleResolved = true;
+      await agent.prompt("chained");
+    });
+
+    await agent.prompt("initial");
+    expect(isStreamingDuringEnd).toBe(false);
+    expect(waitForIdleResolved).toBe(true);
+    expect(calls).toBe(2);
+    expect(agent.state.isStreaming).toBe(false);
+    expect(
+      agent.state.messages.filter((m) => m.role === "user").map((m) => m.content),
+    ).toEqual(["initial", "chained"]);
   });
 
   it("keeps queued steering when a run fails before draining", async () => {
@@ -56,7 +122,7 @@ describe("Agent", () => {
     ).toBe(true);
   });
 
-  it("runs the permission gate even for malformed arguments", async () => {
+  it("runs the permission gate even for malformed arguments and passes signal to hooks (H29)", async () => {
     let calls = 0;
     const gated: StreamFn = () => {
       calls += 1;
@@ -75,6 +141,8 @@ describe("Agent", () => {
     };
     let gateCalls = 0;
     let executed = false;
+    let seenBeforeSignal: AbortSignal | undefined;
+    let seenPrepareSignal: AbortSignal | undefined;
     const tool: AgentTool = {
       name: "write",
       description: "write",
@@ -92,14 +160,20 @@ describe("Agent", () => {
       model,
       streamFn: gated,
       initialState: { tools: [tool] },
-      beforeToolCall: async () => {
+      prepareRequest: async (ctx) => {
+        seenPrepareSignal = ctx.signal;
+      },
+      beforeToolCall: async (_call, _args, signal) => {
         gateCalls += 1;
+        seenBeforeSignal = signal;
         return { block: true, reason: "denied" };
       },
     });
     await agent.prompt("go");
     expect(gateCalls).toBe(1);
     expect(executed).toBe(false);
+    expect(seenPrepareSignal).toBeInstanceOf(AbortSignal);
+    expect(seenBeforeSignal).toBe(seenPrepareSignal);
     const results = agent.state.messages.filter((message) => message.role === "toolResult");
     expect(results).toHaveLength(1);
     expect(toolContentText(results[0]?.content ?? [])).toContain("denied");

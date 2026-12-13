@@ -11,7 +11,10 @@ import type { JsonSchema } from "@cletus/ai";
  */
 type Draft = "2019-09" | "2020-12" | "draft-07";
 
-type Compiler = { compile(schema: unknown): ValidateFunction };
+type Compiler = {
+  compile(schema: unknown): ValidateFunction;
+  removeSchema(schemaKeyRef?: unknown): unknown;
+};
 
 const MAX_CACHE_ENTRIES = 256;
 const cache = new Map<string, ValidateFunction>();
@@ -30,7 +33,11 @@ function compilerFor(draft: Draft): Compiler {
   if (cached) return cached;
   const options = { allErrors: true, strict: false } as const;
   const created: Compiler =
-    draft === "2020-12" ? new Ajv2020(options) : draft === "2019-09" ? new Ajv2019(options) : new Ajv(options);
+    draft === "2020-12"
+      ? new Ajv2020(options)
+      : draft === "2019-09"
+        ? new Ajv2019(options)
+        : new Ajv(options);
   compilers.set(draft, created);
   return created;
 }
@@ -40,28 +47,43 @@ export function validateArgs(
   args: unknown,
   toolName = "tool",
 ): { ok: true } | { ok: false; message: string } {
-  const key = JSON.stringify(schema);
-  let validate = cache.get(key);
-  if (validate) {
-    // Refresh recency (Map iterates in insertion order).
-    cache.delete(key);
-    cache.set(key, validate);
-  } else {
-    try {
-      validate = compilerFor(draftOf(schema)).compile(schema);
+  let validate: ValidateFunction | undefined;
+  try {
+    const key = JSON.stringify(schema);
+    if (typeof key !== "string") {
+      throw new Error("schema is not JSON-serializable");
+    }
+    validate = cache.get(key);
+    if (validate) {
+      // Refresh recency (Map iterates in insertion order).
+      cache.delete(key);
+      cache.set(key, validate);
+    } else {
+      const compiler = compilerFor(draftOf(schema));
+      try {
+        validate = compiler.compile(schema);
+      } finally {
+        // Drop Ajv's internal schema/$id cache immediately so distinct schemas
+        // sharing an $id never collide and evicted LRU entries aren't retained.
+        try {
+          compiler.removeSchema(schema);
+        } catch {
+          // Ignore cleanup errors for malformed schemas.
+        }
+      }
       if (cache.size >= MAX_CACHE_ENTRIES) {
         const oldest = cache.keys().next().value;
         if (oldest !== undefined) cache.delete(oldest);
       }
       cache.set(key, validate);
-    } catch (error) {
-      return {
-        ok: false,
-        message: `Invalid arguments for ${toolName}: schema error: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      };
     }
+  } catch (error) {
+    return {
+      ok: false,
+      message: `Invalid arguments for ${toolName}: schema error: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    };
   }
   if (validate(args)) return { ok: true };
   const detail = (validate.errors ?? [])

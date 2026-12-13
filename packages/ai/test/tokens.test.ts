@@ -48,4 +48,17 @@ describe("estimateMessageTokens with tool images", () => {
       ]),
     ).toBe("shot.png — image/png\n[图片: a.png  image/png]");
   });
+
+  it("estimates tokens for redacted_thinking assistant blocks", () => {
+    const msg: Message = {
+      role: "assistant",
+      content: [{ type: "redacted_thinking", data: "abcdefgh" }],
+      provider: "anthropic",
+      model: "claude",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+      stopReason: "stop",
+      timestamp: 1,
+    };
+    expect(estimateMessageTokens(msg)).toBe(6);
+  });
 });

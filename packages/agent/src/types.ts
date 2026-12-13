@@ -63,6 +63,7 @@ export type PrepareRequestContext = {
   messages: AgentMessage[];
   tools: AgentTool[];
   model: Model;
+  signal: AbortSignal;
 };
 export type PrepareRequestResult =
   | { systemPrompt?: string; messages?: AgentMessage[]; model?: Model }
@@ -83,6 +84,7 @@ export type AgentOptions = {
   beforeToolCall?: (
     call: ToolCallContent,
     args: unknown,
+    signal: AbortSignal,
   ) => Promise<{ block?: boolean; reason?: string } | void>;
   afterToolCall?: (
     call: ToolCallContent,

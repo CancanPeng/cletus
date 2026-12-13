@@ -26,6 +26,7 @@ export function estimateMessageTokens(message: Message): number {
     for (const block of message.content) {
       if (block.type === "text") total += estimateTokens(block.text);
       else if (block.type === "thinking") total += estimateTokens(block.thinking);
+      else if (block.type === "redacted_thinking") total += estimateTokens(block.data);
       else total += estimateTokens(block.name + JSON.stringify(block.arguments));
     }
   } else {

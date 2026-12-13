@@ -49,6 +49,7 @@ async function consumeStream(
   stream: AsyncIterable<AssistantStreamEvent>,
   model: Model,
   emit: Emit,
+  signal: AbortSignal,
 ): Promise<AssistantMessage> {
   let text = "";
   let thinking = "";
@@ -60,54 +61,81 @@ async function consumeStream(
       ...[...toolCalls.entries()].sort((a, b) => a[0] - b[0]).map(([, call]) => call),
     ];
   };
+  let started = false;
+  const ensureStarted = async (message: AssistantMessage = partial): Promise<void> => {
+    if (started) return;
+    started = true;
+    await emit({ type: "message_start", message });
+  };
   let final: AssistantMessage | undefined;
 
-  for await (const event of stream) {
-    if (event.type === "start") {
-      await emit({ type: "message_start", message: partial });
-    } else if (event.type === "text_delta") {
-      text += event.delta;
-      rebuild();
-      await emit({
-        type: "message_update",
-        message: partial,
-        delta: { type: "text", text: event.delta },
-      });
-    } else if (event.type === "thinking_delta") {
-      thinking += event.delta;
-      rebuild();
-      await emit({
-        type: "message_update",
-        message: partial,
-        delta: { type: "thinking", text: event.delta },
-      });
-    } else if (event.type === "toolcall_start") {
-      toolCalls.set(event.index, {
-        type: "toolCall",
-        id: event.id,
-        name: event.name,
-        arguments: {},
-      });
-      rebuild();
-      await emit({ type: "message_update", message: partial });
-    } else if (event.type === "toolcall_delta") {
-      await emit({
-        type: "message_update",
-        message: partial,
-        delta: { type: "toolcall", index: event.index, delta: event.delta },
-      });
-    } else if (event.type === "toolcall_end") {
-      toolCalls.set(event.index, event.toolCall);
-      rebuild();
-      await emit({ type: "message_update", message: partial });
-    } else if (event.type === "done" || event.type === "error") {
-      final = event.message;
+  try {
+    for await (const event of stream) {
+      if (event.type === "start") {
+        await ensureStarted(partial);
+      } else if (event.type === "text_delta") {
+        await ensureStarted(partial);
+        text += event.delta;
+        rebuild();
+        await emit({
+          type: "message_update",
+          message: partial,
+          delta: { type: "text", text: event.delta },
+        });
+      } else if (event.type === "thinking_delta") {
+        await ensureStarted(partial);
+        thinking += event.delta;
+        rebuild();
+        await emit({
+          type: "message_update",
+          message: partial,
+          delta: { type: "thinking", text: event.delta },
+        });
+      } else if (event.type === "toolcall_start") {
+        await ensureStarted(partial);
+        toolCalls.set(event.index, {
+          type: "toolCall",
+          id: event.id,
+          name: event.name,
+          arguments: {},
+        });
+        rebuild();
+        await emit({ type: "message_update", message: partial });
+      } else if (event.type === "toolcall_delta") {
+        await ensureStarted(partial);
+        await emit({
+          type: "message_update",
+          message: partial,
+          delta: { type: "toolcall", index: event.index, delta: event.delta },
+        });
+      } else if (event.type === "toolcall_end") {
+        await ensureStarted(partial);
+        toolCalls.set(event.index, event.toolCall);
+        rebuild();
+        await emit({ type: "message_update", message: partial });
+      } else if (event.type === "done" || event.type === "error") {
+        final = event.message;
+      }
     }
-  }
 
-  const result = final ?? assistantMessage(model, contentFor(text, thinking), "stop");
-  await emit({ type: "message_end", message: result });
-  return result;
+    const result = final ?? assistantMessage(model, contentFor(text, thinking), "stop");
+    await ensureStarted(result);
+    await emit({ type: "message_end", message: result });
+    return result;
+  } catch (error) {
+    const aborted =
+      signal.aborted || (error instanceof Error && error.name === "AbortError");
+    const result = assistantMessage(
+      model,
+      contentFor(text, thinking),
+      aborted ? "aborted" : "error",
+      emptyUsage(),
+      aborted ? "Aborted" : error instanceof Error ? error.message : String(error),
+    );
+    await ensureStarted(result);
+    await emit({ type: "message_end", message: result });
+    return result;
+  }
 }
 
 export async function runAgentLoop(
@@ -148,11 +176,8 @@ export async function runAgentLoop(
 
   for (;;) {
     if (signal.aborted) {
-      const aborted = errorAssistant(model, "Aborted");
-      aborted.stopReason = "aborted";
-      messages.push(aborted);
-      await emitMessage(emit, aborted);
-      await emit({ type: "turn_end", message: aborted, toolResults: [] });
+      // Do not emit an unpaired turn_end or append a synthetic empty assistant
+      // message before a turn has even started.
       break;
     }
     if (turn >= maxTurns) {
@@ -186,23 +211,42 @@ export async function runAgentLoop(
 
     if (config.prepareRequest) {
       try {
-        const prepared = await config.prepareRequest({ systemPrompt, messages, tools, model });
+        const prepared = await config.prepareRequest({
+          systemPrompt,
+          messages,
+          tools,
+          model,
+          signal,
+        });
         if (prepared?.systemPrompt !== undefined) systemPrompt = prepared.systemPrompt;
         if (prepared?.messages) messages = prepared.messages;
         if (prepared?.model) model = prepared.model;
       } catch (error) {
-        const failed = errorAssistant(
+        const aborted =
+          signal.aborted || (error instanceof Error && error.name === "AbortError");
+        const failed = assistantMessage(
           model,
-          error instanceof Error ? error.message : String(error),
+          [],
+          aborted ? "aborted" : "error",
+          emptyUsage(),
+          aborted ? "Aborted" : error instanceof Error ? error.message : String(error),
         );
         messages.push(failed);
         await emitMessage(emit, failed);
         await emit({ type: "turn_end", message: failed, toolResults: [] });
         break;
       }
+      if (signal.aborted) {
+        const aborted = assistantMessage(model, [], "aborted", emptyUsage(), "Aborted");
+        messages.push(aborted);
+        await emitMessage(emit, aborted);
+        await emit({ type: "turn_end", message: aborted, toolResults: [] });
+        break;
+      }
     }
 
-    let assistant: AssistantMessage;
+    let stream: AsyncIterable<AssistantStreamEvent> | undefined;
+    let setupError: AssistantMessage | undefined;
     try {
       const llmContext: LlmContext = {
         systemPrompt,
@@ -214,17 +258,21 @@ export async function runAgentLoop(
         })),
       };
       const apiKey = config.getApiKey?.(model);
-      const stream = config.streamFn(model, llmContext, {
+      stream = config.streamFn(model, llmContext, {
         signal,
         ...(apiKey !== undefined ? { apiKey } : {}),
       });
-      assistant = await consumeStream(stream, model, emit);
     } catch (error) {
-      assistant = errorAssistant(
-        model,
-        error instanceof Error ? error.message : String(error),
-      );
+      const aborted =
+        signal.aborted || (error instanceof Error && error.name === "AbortError");
+      setupError = aborted
+        ? assistantMessage(model, [], "aborted", emptyUsage(), "Aborted")
+        : errorAssistant(model, error instanceof Error ? error.message : String(error));
+      await emitMessage(emit, setupError);
     }
+
+    const assistant =
+      setupError ?? (await consumeStream(stream!, model, emit, signal));
 
     messages.push(assistant);
 
@@ -232,6 +280,7 @@ export async function runAgentLoop(
       (block): block is ToolCallContent => block.type === "toolCall",
     );
     const failed = assistant.stopReason === "error" || assistant.stopReason === "aborted";
+    const truncated = assistant.stopReason === "length" && calls.length > 0;
     const toolResults: Message[] = [];
     const recordResult = async (call: ToolCallContent, text: string): Promise<void> => {
       const message: Message = {
@@ -248,7 +297,11 @@ export async function runAgentLoop(
     };
 
     let terminated = false;
-    if (!failed) {
+    if (truncated) {
+      for (const call of calls) {
+        await recordResult(call, "Tool call truncated by max_tokens limit; not executed");
+      }
+    } else if (!failed) {
       for (const [index, call] of calls.entries()) {
         if (signal.aborted || terminated) {
           // Every tool call must be answered, or providers reject the next
@@ -264,6 +317,7 @@ export async function runAgentLoop(
           toolName: call.name,
           args: call.arguments,
         });
+        let toolCompleted = false;
         const result = await runToolCall(
           call,
           tools,
@@ -272,6 +326,7 @@ export async function runAgentLoop(
             toolCallId: call.id,
             signal,
             onUpdate: (partial) => {
+              if (toolCompleted) return;
               // Fire-and-forget progress; Agent.emit isolates listener errors.
               void emit({
                 type: "tool_execution_update",
@@ -283,8 +338,8 @@ export async function runAgentLoop(
           {
             ...(config.beforeToolCall
               ? {
-                  beforeToolCall: async (toolCall, args) =>
-                    config.beforeToolCall?.(toolCall, args),
+                  beforeToolCall: async (toolCall, args, toolSignal) =>
+                    config.beforeToolCall?.(toolCall, args, toolSignal),
                 }
               : {}),
             ...(config.afterToolCall
@@ -295,6 +350,7 @@ export async function runAgentLoop(
               : {}),
           },
         );
+        toolCompleted = true;
         await emit({
           type: "tool_execution_end",
           toolCallId: call.id,
@@ -322,13 +378,15 @@ export async function runAgentLoop(
 
     await emit({ type: "turn_end", message: assistant, toolResults });
 
-    if (failed || terminated) break;
+    if (failed || truncated || terminated || signal.aborted) break;
 
     const steering = config.drainSteering?.() ?? [];
     await appendQueued(steering);
-    const followUp = config.drainFollowUp?.() ?? [];
-    await appendQueued(followUp);
-    if (calls.length === 0 && steering.length === 0 && followUp.length === 0) break;
+    if (calls.length === 0 && steering.length === 0) {
+      const followUp = config.drainFollowUp?.() ?? [];
+      await appendQueued(followUp);
+      if (followUp.length === 0) break;
+    }
   }
 
   await emit({ type: "agent_end", messages });

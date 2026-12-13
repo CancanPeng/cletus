@@ -27,7 +27,10 @@ describe("AssistantEventStream", () => {
   });
 
   it("keeps the final message when iteration ends normally", async () => {
-    const stream = new AssistantEventStream();
+    let closed = 0;
+    const stream = new AssistantEventStream(() => {
+      closed += 1;
+    });
     const final = assistantMessage(model, [{ type: "text", text: "done" }], "stop");
     stream.push({ type: "start", partial: assistantMessage(model, [], "stop") });
     stream.end(final);
@@ -37,5 +40,27 @@ describe("AssistantEventStream", () => {
     }
 
     expect(await stream.result()).toBe(final);
+    expect(closed).toBe(0);
+  });
+
+  it("invokes onClose once and clears queued events on early return (H26)", async () => {
+    let closed = 0;
+    const stream = new AssistantEventStream(() => {
+      closed += 1;
+    });
+    stream.push({ type: "start", partial: assistantMessage(model, [], "stop") });
+    stream.push({ type: "text_delta", delta: "first" });
+    stream.push({ type: "text_delta", delta: "second" });
+    stream.push({ type: "text_delta", delta: "third" });
+
+    const iterator = stream[Symbol.asyncIterator]();
+    expect((await iterator.next()).value?.type).toBe("start");
+    expect(await iterator.return?.()).toEqual({ value: undefined, done: true });
+    // Calling return() again does not double-invoke onClose.
+    expect(await iterator.return?.()).toEqual({ value: undefined, done: true });
+    expect(closed).toBe(1);
+    // Buffered queue entries were cleared.
+    expect(await iterator.next()).toEqual({ value: undefined, done: true });
+    expect((await stream.result()).stopReason).toBe("aborted");
   });
 });
