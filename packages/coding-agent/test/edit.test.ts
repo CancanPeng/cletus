@@ -137,4 +137,91 @@ describe("edit tool", () => {
     expect(entries.filter((e) => e.endsWith(".cletus.tmp"))).toEqual([]);
     expect(await readFile(filePath, "utf8")).toBe("hello\n");
   });
+
+  it("does not double CR (\\r\\r\\n) when LF oldText is replaced with CRLF newText in a CRLF file", async () => {
+    const cwd = await temp();
+    const path = join(cwd, "crlf.txt");
+    await writeFile(path, "a\r\nb\r\nc\r\n", "utf8");
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createEditTool({ policy });
+    const result = await tool.execute(
+      {
+        path: "crlf.txt",
+        edits: [{ oldText: "a\nb", newText: "x\r\ny" }],
+      },
+      context(cwd),
+    );
+    expect(result.isError, toolContentText(result.content)).toBeFalsy();
+    const updated = await readFile(path, "utf8");
+    expect(updated).toBe("x\r\ny\r\nc\r\n");
+    expect(updated).not.toContain("\r\r\n");
+  });
+
+  it("rejects non-UTF-8 binary files without corrupting them", async () => {
+    const cwd = await temp();
+    const path = join(cwd, "invalid-utf8.bin");
+    const originalBytes = Buffer.from([0x80, 0x81, 0xff, 0xfe, 0x61, 0x62]);
+    await writeFile(path, originalBytes);
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createEditTool({ policy });
+    const result = await tool.execute(
+      { path: "invalid-utf8.bin", edits: [{ oldText: "ab", newText: "cd" }] },
+      context(cwd),
+    );
+    expect(result.isError).toBe(true);
+    expect(toolContentText(result.content)).toMatch(/UTF-8|binary/i);
+    expect((await readFile(path)).equals(originalBytes)).toBe(true);
+  });
+
+  it("rejects files exceeding the 10MB edit size cap", async () => {
+    const cwd = await temp();
+    const path = join(cwd, "huge.txt");
+    await writeFile(path, Buffer.alloc(10 * 1024 * 1024 + 1, 0x61));
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createEditTool({ policy });
+    const result = await tool.execute(
+      { path: "huge.txt", edits: [{ oldText: "aaa", newText: "bbb" }] },
+      context(cwd),
+    );
+    expect(result.isError).toBe(true);
+    expect(toolContentText(result.content)).toContain("10MB");
+  });
+
+  it("preserves UTF-8 BOM without triggering false concurrent change errors", async () => {
+    const cwd = await temp();
+    const path = join(cwd, "bom.txt");
+    await writeFile(path, "\uFEFFhello\nworld\n", "utf8");
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createEditTool({ policy });
+    const result = await tool.execute(
+      { path: "bom.txt", edits: [{ oldText: "world", newText: "cletus" }] },
+      context(cwd),
+    );
+    expect(result.isError, toolContentText(result.content)).toBeFalsy();
+    expect(await readFile(path, "utf8")).toBe("\uFEFFhello\ncletus\n");
+  });
 });

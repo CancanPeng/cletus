@@ -171,6 +171,123 @@ describe("bash tool", () => {
     expect(text).not.toContain("Full output:");
     await expect(access(victim)).rejects.toThrow();
   });
+
+  it("gives stdin-reading commands immediate EOF instead of hanging", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-bash-stdin-"));
+    dirs.push(cwd);
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createBashTool({ policy, cwd, home: cwd, model: "fake", sessionId: "test" });
+    const started = Date.now();
+    const result = await tool.execute(
+      { command: "cat", timeout: 5000 },
+      {
+        cwd,
+        toolCallId: "call-stdin",
+        signal: new AbortController().signal,
+        onUpdate: () => {},
+      },
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.isError).toBe(false);
+    expect(toolContentText(result.content)).toContain("Exit code: 0");
+  });
+
+  it("returns immediately without executing when signal is already aborted", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-bash-preabort-"));
+    dirs.push(cwd);
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createBashTool({ policy, cwd, home: cwd, model: "fake", sessionId: "test" });
+    const controller = new AbortController();
+    controller.abort();
+    const marker = join(cwd, "should-not-exist");
+    const result = await tool.execute(
+      { command: `touch "${marker}"` },
+      {
+        cwd,
+        toolCallId: "call-preabort",
+        signal: controller.signal,
+        onUpdate: () => {},
+      },
+    );
+    expect(result.isError).toBe(true);
+    expect(toolContentText(result.content)).toContain("Command aborted");
+    await expect(access(marker)).rejects.toThrow();
+  });
+
+  it("truncates large output on abort instead of dumping raw buffer", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-bash-abort-trunc-"));
+    dirs.push(cwd);
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createBashTool({ policy, cwd, home: cwd, model: "fake", sessionId: "test" });
+    const controller = new AbortController();
+    let aborted = false;
+    const result = await tool.execute(
+      {
+        command:
+          'for i in $(seq 1 3000); do echo "line-$i-0123456789abcdef"; done; sleep 0.15; echo "READY"; sleep 30',
+      },
+      {
+        cwd,
+        toolCallId: "call-abort-trunc",
+        signal: controller.signal,
+        onUpdate: (partial) => {
+          if (!aborted && toolContentText(partial.content).includes("READY")) {
+            aborted = true;
+            controller.abort();
+          }
+        },
+      },
+    );
+    expect(result.isError).toBe(true);
+    const text = toolContentText(result.content) ?? "";
+    expect(text).toContain("Command aborted");
+    expect(text).toContain("truncated");
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThan(60_000);
+  });
+
+  it("decodes interleaved multibyte UTF-8 on stdout and stderr independently", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-bash-dual-utf8-"));
+    dirs.push(cwd);
+    const policy = new PermissionPolicy({
+      cwd,
+      readOnlyRoots: [],
+      allowWrite: [],
+      yolo: true,
+      interactive: false,
+    });
+    const tool = createBashTool({ policy, cwd, home: cwd, model: "fake", sessionId: "test" });
+    const result = await tool.execute(
+      { command: "printf '\\344\\275'; printf '\\345\\245' >&2; sleep 0.05; printf '\\240'; printf '\\275' >&2" },
+      {
+        cwd,
+        toolCallId: "call-dual-utf8",
+        signal: new AbortController().signal,
+        onUpdate: () => {},
+      },
+    );
+    const text = toolContentText(result.content) ?? "";
+    expect(text).toContain("你");
+    expect(text).toContain("好");
+    expect(text).not.toContain("\uFFFD");
+  });
 });
 
 describe("bash tool environment", () => {

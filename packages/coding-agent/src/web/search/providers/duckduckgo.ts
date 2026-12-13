@@ -18,17 +18,22 @@ export function parseDuckDuckGoHtml(html: string, limit: number): SearchSource[]
     if (!match) continue;
     const href = /href="([^"]+)"/i.exec(match[1] ?? "");
     if (!href) continue;
-    let url = decodeHtml(href[1] ?? "");
-    if (url.startsWith("//")) url = `https:${url}`;
+    let rawUrl = decodeHtml(href[1] ?? "");
+    if (rawUrl.startsWith("//")) rawUrl = `https:${rawUrl}`;
+    let url: string;
     try {
-      const parsed = new URL(url, "https://duckduckgo.com");
+      const parsed = new URL(rawUrl, "https://duckduckgo.com");
       const redirect = parsed.searchParams.get("uddg");
-      if (redirect) url = redirect;
+      const target = redirect !== null ? new URL(redirect) : parsed;
+      if (target.protocol !== "http:" && target.protocol !== "https:") {
+        continue;
+      }
+      url = target.toString();
     } catch {
       continue;
     }
     const title = stripHtml(match[2] ?? "");
-    if (!title || !url.startsWith("http")) continue;
+    if (!title) continue;
     const start = (match.index ?? 0) + match[0].length;
     const next = matches[index + 1]?.index ?? html.length;
     const section = html.slice(start, next);

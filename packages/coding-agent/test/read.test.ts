@@ -1,9 +1,13 @@
+import { execFile } from "node:child_process";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { promisify } from "node:util";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { PermissionPolicy } from "../src/permissions/policy.js";
 import { createReadTool } from "../src/tools/read.js";
+
+const execFileAsync = promisify(execFile);
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -174,5 +178,101 @@ describe("read tool images", () => {
       context(cwd),
     );
     expect(result.content[1]).toMatchObject({ type: "image", mediaType: "image/png" });
+  });
+
+  it("parses JPEG dimensions past 0xFF fill bytes and standalone markers (0x01, 0xD0-0xD8)", async () => {
+    const cwd = await temp();
+    // SOI + 0xFF fill + TEM (0x01) + RST0 (0xD0) + 0xFF 0xFF fill + SOF0 (320x240)
+    const sof = Buffer.alloc(13);
+    sof[0] = 0xff;
+    sof[1] = 0xff; // fill byte
+    sof[2] = 0xc0; // SOF0
+    sof.writeUInt16BE(11, 3);
+    sof[5] = 8;
+    sof.writeUInt16BE(240, 6); // height
+    sof.writeUInt16BE(320, 8); // width
+    const data = Buffer.concat([
+      Buffer.from([0xff, 0xd8]), // SOI
+      Buffer.from([0xff, 0xff, 0x01]), // fill + TEM standalone
+      Buffer.from([0xff, 0xd0]), // RST0 standalone
+      sof,
+    ]);
+    await writeFile(join(cwd, "padded.jpg"), data);
+    const result = await createReadTool({ policy: policyFor(cwd), cwd }).execute(
+      { path: "padded.jpg" },
+      context(cwd),
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]).toMatchObject({ type: "text" });
+    expect((result.content[0] as { text: string }).text).toContain("320×240");
+    expect(result.content[1]).toMatchObject({ type: "image", mediaType: "image/jpeg" });
+  });
+
+  it("rejects JPEG that hits EOI (0xD9) before any SOF marker", async () => {
+    const cwd = await temp();
+    await writeFile(join(cwd, "eoi.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+    const result = await createReadTool({ policy: policyFor(cwd), cwd }).execute(
+      { path: "eoi.jpg" },
+      context(cwd),
+    );
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("Cannot read binary file");
+  });
+
+  it("rejects non-regular files such as FIFOs without deadlocking", async () => {
+    const cwd = await temp();
+    const fifoPath = join(cwd, "pipe.fifo");
+    await execFileAsync("mkfifo", [fifoPath]);
+    const started = Date.now();
+    const result = await createReadTool({ policy: policyFor(cwd), cwd }).execute(
+      { path: "pipe.fifo" },
+      context(cwd),
+    );
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.isError).toBe(true);
+    expect((result.content[0] as { text: string }).text).toContain("Cannot read non-regular file");
+  });
+
+  it("loops handle.read on short reads until EOF instead of truncating", async () => {
+    const cwd = await temp();
+    const filePath = join(cwd, "short.txt");
+    await writeFile(filePath, "hello world from short reads", "utf8");
+
+    vi.resetModules();
+    vi.doMock("node:fs/promises", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("node:fs/promises")>();
+      return {
+        ...actual,
+        open: async (...args: Parameters<typeof actual.open>) => {
+          const realHandle = await actual.open(...args);
+          const originalRead = realHandle.read.bind(realHandle);
+          const proxyHandle = Object.create(realHandle) as typeof realHandle;
+          proxyHandle.read = (async (
+            buffer: NodeJS.ArrayBufferView,
+            offset?: number | null,
+            length?: number | null,
+            position?: number | null,
+          ) => {
+            const capped = Math.min(length ?? 0, 4);
+            return await originalRead(buffer, offset ?? 0, capped, position ?? null);
+          }) as typeof realHandle.read;
+          return proxyHandle;
+        },
+      };
+    });
+    try {
+      const { createReadTool: createMockedReadTool } = await import("../src/tools/read.js");
+      const result = await createMockedReadTool({ policy: policyFor(cwd), cwd }).execute(
+        { path: "short.txt" },
+        context(cwd),
+      );
+      expect(result.isError).toBeFalsy();
+      expect((result.content[0] as { text: string }).text).toContain(
+        "hello world from short reads",
+      );
+    } finally {
+      vi.doUnmock("node:fs/promises");
+      vi.resetModules();
+    }
   });
 });

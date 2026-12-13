@@ -1,3 +1,4 @@
+import { constants as fsConstants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { basename } from "node:path";
 import type { AgentTool, ToolResult } from "@cletus/agent";
@@ -42,17 +43,29 @@ function jpegInfo(
     0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf,
   ]);
   let offset = 2;
-  while (offset + 9 < data.length) {
+  while (offset < data.length) {
     if (data[offset] !== 0xff) return "invalid";
-    const marker = data[offset + 1] ?? 0;
+    // Skip any number of 0xFF fill bytes preceding a marker (JPEG B.1.1.2).
+    while (offset < data.length && data[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= data.length) return "invalid";
+    const marker = data[offset]!;
+    offset += 1;
+    // Stuffed zero byte, EOI, or SOS before SOF means no valid frame header.
+    if (marker === 0x00 || marker === 0xd9 || marker === 0xda) return "invalid";
+    // Standalone markers carry no length field (TEM 0x01, RST0-RST7 0xD0-0xD7, SOI 0xD8).
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+    if (offset + 2 > data.length) return "invalid";
+    const length = data.readUInt16BE(offset);
+    if (length < 2) return "invalid";
     if (SOF.has(marker)) {
-      const height = data.readUInt16BE(offset + 5);
-      const width = data.readUInt16BE(offset + 7);
+      if (length < 7 || offset + 7 > data.length) return "invalid";
+      const height = data.readUInt16BE(offset + 3);
+      const width = data.readUInt16BE(offset + 5);
       return width > 0 && height > 0 ? { width, height } : undefined;
     }
-    const length = data.readUInt16BE(offset + 2);
-    if (length < 2) return "invalid";
-    offset += 2 + length;
+    offset += length;
   }
   return "invalid";
 }
@@ -81,19 +94,52 @@ export function createReadTool(deps: {
       const offset = Math.max(1, Number(params["offset"] ?? 1));
       const limit = Math.max(1, Number(params["limit"] ?? 2000));
       const path = await deps.policy.resolveRead(input);
-      const info = await stat(path);
-      if (info.isDirectory()) {
+      const preInfo = await stat(path);
+      if (preInfo.isDirectory()) {
         return {
           isError: true,
           content: [{ type: "text", text: `Cannot read directory: ${path}` }],
         };
       }
-      const handle = await open(path, "r");
+      if (!preInfo.isFile()) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `Cannot read non-regular file: ${path}` }],
+        };
+      }
+      const openFlags =
+        fsConstants.O_NONBLOCK !== undefined
+          ? fsConstants.O_RDONLY | fsConstants.O_NONBLOCK
+          : "r";
+      const handle = await open(path, openFlags);
       try {
+        const info = await handle.stat();
+        if (info.isDirectory()) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Cannot read directory: ${path}` }],
+          };
+        }
+        if (!info.isFile()) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `Cannot read non-regular file: ${path}` }],
+          };
+        }
         const size = Math.min(info.size, MAX_BYTES);
-        const buffer = Buffer.alloc(size);
-        const { bytesRead } = await handle.read(buffer, 0, size, 0);
-        const data = buffer.subarray(0, bytesRead);
+        const buffer = Buffer.allocUnsafe(size);
+        let totalRead = 0;
+        while (totalRead < size) {
+          const { bytesRead } = await handle.read(
+            buffer,
+            totalRead,
+            size - totalRead,
+            totalRead,
+          );
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+        }
+        const data = buffer.subarray(0, totalRead);
 
         const candidate = sniffImage(data);
         const imageInfo = candidate

@@ -6,15 +6,27 @@ export type QueryConstraints = {
   includeFileTypes: string[];
 };
 
+function normalizeSite(site: string): string {
+  return site.toLowerCase().replace(/^www\./, "");
+}
+
 export function parseQueryConstraints(query: string): QueryConstraints {
   const includeSites: string[] = [];
   const excludeSites: string[] = [];
   const includeFileTypes: string[] = [];
   const tokenPattern = /(^|\s)(-?site:)([^\s]+)|(^|\s)filetype:([^\s]+)/gi;
   for (const match of query.matchAll(tokenPattern)) {
-    if (match[2] === "site:" && match[3]) includeSites.push(match[3].toLowerCase());
-    else if (match[2] === "-site:" && match[3]) excludeSites.push(match[3].toLowerCase());
-    else if (match[5]) includeFileTypes.push(match[5].toLowerCase());
+    const op = match[2]?.toLowerCase();
+    if (op === "site:" && match[3]) {
+      const site = normalizeSite(match[3]);
+      if (site) includeSites.push(site);
+    } else if (op === "-site:" && match[3]) {
+      const site = normalizeSite(match[3]);
+      if (site) excludeSites.push(site);
+    } else if (match[5]) {
+      const fileType = match[5].toLowerCase().replace(/^\.+/, "");
+      if (fileType) includeFileTypes.push(fileType);
+    }
   }
   return {
     includeSites,
@@ -23,16 +35,18 @@ export function parseQueryConstraints(query: string): QueryConstraints {
   };
 }
 
-function hostOf(url: string): string {
+function parseUrl(url: string): URL | undefined {
   try {
-    return new URL(url).hostname.replace(/^www\./, "").toLowerCase();
+    return new URL(url);
   } catch {
-    return "";
+    return undefined;
   }
 }
 
 function matchesSite(host: string, site: string): boolean {
-  return host === site || host.endsWith(`.${site}`);
+  const normalized = normalizeSite(site);
+  if (!normalized) return false;
+  return host === normalized || host.endsWith(`.${normalized}`);
 }
 
 export function filterSources(
@@ -40,15 +54,29 @@ export function filterSources(
   constraints: QueryConstraints,
 ): SearchSource[] {
   return sources.filter((source) => {
-    const host = hostOf(source.url);
+    const parsed = parseUrl(source.url);
+    if (!parsed) return false;
+    const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
     if (!host) return false;
     if (constraints.includeSites.length > 0) {
       if (!constraints.includeSites.some((site) => matchesSite(host, site))) return false;
     }
     if (constraints.excludeSites.some((site) => matchesSite(host, site))) return false;
     if (constraints.includeFileTypes.length > 0) {
-      const path = source.url.toLowerCase();
-      if (!constraints.includeFileTypes.some((type) => path.includes(`.${type}`))) return false;
+      const pathname = parsed.pathname.toLowerCase();
+      const segment = pathname.slice(pathname.lastIndexOf("/") + 1);
+      if (
+        !constraints.includeFileTypes.some((rawType) => {
+          const type = rawType.toLowerCase().replace(/^\.+/, "");
+          return (
+            type.length > 0 &&
+            segment.length > type.length + 1 &&
+            segment.endsWith(`.${type}`)
+          );
+        })
+      ) {
+        return false;
+      }
     }
     return true;
   });
