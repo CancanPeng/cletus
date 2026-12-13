@@ -322,16 +322,21 @@ function serializeMessage(entry: SessionEntry): string {
     return `## User\n${message.content}${images ? `\n${images}` : ""}\n`;
   }
   if (message.role === "assistant") {
-    const text = message.content
-      .map((block: AssistantContent) =>
-        block.type === "text"
-          ? block.text
-          : block.type === "thinking"
-            ? `[thinking] ${block.thinking}`
-            : `[tool ${block.name}] ${JSON.stringify(block.arguments)}`,
-      )
-      .join("\n");
-    return `## Assistant\n${text}\n`;
+    const parts: string[] = [];
+    for (const block of message.content as ReadonlyArray<
+      AssistantContent | { type: "redacted_thinking"; data: string }
+    >) {
+      if (block.type === "text") {
+        parts.push(block.text);
+      } else if (block.type === "thinking") {
+        parts.push(`[thinking] ${block.thinking}`);
+      } else if (block.type === "toolCall") {
+        parts.push(`[tool ${block.name}] ${JSON.stringify(block.arguments)}`);
+      } else if (block.type === "redacted_thinking") {
+        // Opaque provider token; omit from compaction summary text.
+      }
+    }
+    return `## Assistant\n${parts.join("\n")}\n`;
   }
   if (message.role === "toolResult") {
     return `## Tool result (${message.toolName})\n${toolContentText(message.content)}\n`;

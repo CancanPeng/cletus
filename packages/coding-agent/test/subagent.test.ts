@@ -1005,4 +1005,266 @@ export default function (api) {
       await rm(cwd, { recursive: true, force: true });
     }
   });
+
+  it("short-circuits immediately when signal is already aborted before spawn (H37)", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let streamCalls = 0;
+    let createToolsCalls = 0;
+    const run = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        streamCalls += 1;
+        const stream = new AssistantEventStream();
+        stream.end(assistantMessage(model, [{ type: "text", text: "should not run" }], "stop"));
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => {
+        createToolsCalls += 1;
+        return [];
+      },
+      buildSystemPrompt: () => "parent prompt",
+    });
+
+    const result = await run({
+      description: "pre-aborted",
+      prompt: "do nothing",
+      signal: controller.signal,
+    });
+    expect(result.isError).toBe(true);
+    expect(toolContentText(result.content)).toMatch(/aborted/i);
+    expect(streamCalls).toBe(0);
+    expect(createToolsCalls).toBe(0);
+  });
+
+  it("returns isError with the real error/abort reason on API error, thrown stream, or abort (H37)", async () => {
+    // 1) Stream emits error event (e.g. HTTP 503)
+    const runApiError = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        const stream = new AssistantEventStream();
+        stream.fail(
+          assistantMessage(model, [], "error", undefined, "HTTP 503 Service Unavailable"),
+          "HTTP 503 Service Unavailable",
+        );
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => [],
+      buildSystemPrompt: () => "parent prompt",
+    });
+    const apiErrRes = await runApiError({ description: "err", prompt: "run" });
+    expect(apiErrRes.isError).toBe(true);
+    expect(toolContentText(apiErrRes.content)).toContain("HTTP 503 Service Unavailable");
+    expect(toolContentText(apiErrRes.content)).not.toContain("Subagent produced no output");
+
+    // 2) streamFn throws synchronously
+    const runThrown = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        throw new Error("ECONNRESET");
+      },
+      policy: typingPolicy(),
+      createTools: () => [],
+      buildSystemPrompt: () => "parent prompt",
+    });
+    const thrownRes = await runThrown({ description: "throw", prompt: "run" });
+    expect(thrownRes.isError).toBe(true);
+    expect(toolContentText(thrownRes.content)).toContain("ECONNRESET");
+    expect(toolContentText(thrownRes.content)).not.toContain("Subagent produced no output");
+
+    // 3) Mid-run abort via signal
+    const controller = new AbortController();
+    const runAborted = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        const stream = new AssistantEventStream();
+        stream.end(
+          assistantMessage(
+            model,
+            [{ type: "toolCall", id: "c1", name: "ls", arguments: {} }],
+            "toolUse",
+          ),
+        );
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => [
+        echoTool("ls", () => {
+          controller.abort();
+        }),
+      ],
+      buildSystemPrompt: () => "parent prompt",
+    });
+    const abortRes = await runAborted({
+      description: "abort",
+      prompt: "run",
+      signal: controller.signal,
+    });
+    expect(abortRes.isError).toBe(true);
+    expect(toolContentText(abortRes.content)).toMatch(/Subagent aborted/i);
+    expect(toolContentText(abortRes.content)).not.toContain("Subagent produced no output");
+  });
+
+  it("appends a clear turn-limit notice and preserves final output when hitting the 30-turn cap (H37)", async () => {
+    let call = 0;
+    const run = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        call += 1;
+        const stream = new AssistantEventStream();
+        stream.end(
+          assistantMessage(
+            model,
+            [
+              { type: "text", text: `Progress on turn ${call}` },
+              { type: "toolCall", id: `c_${call}`, name: "ls", arguments: {} },
+            ],
+            "toolUse",
+          ),
+        );
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => [echoTool("ls")],
+      buildSystemPrompt: () => "parent prompt",
+    });
+
+    const result = await run({ description: "long", prompt: "keep working" });
+    expect(result.isError).not.toBe(true);
+    const text = toolContentText(result.content);
+    expect(text).toContain("Progress on turn 30");
+    expect(text).toMatch(/30-turn limit/i);
+    expect(result.details).toMatchObject({ turns: 30 });
+  });
+
+  it("tail-truncates long output with ... prefix so the final report is preserved (H37)", async () => {
+    let turn = 0;
+    const finalReport = "FINAL_REPORT: root cause identified in auth.ts and verified.";
+    const run = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        turn += 1;
+        const stream = new AssistantEventStream();
+        if (turn === 1) {
+          stream.end(
+            assistantMessage(
+              model,
+              [
+                { type: "text", text: `EARLY_NARRATION_START ${"a".repeat(5000)}` },
+                { type: "toolCall", id: "c1", name: "ls", arguments: {} },
+              ],
+              "toolUse",
+            ),
+          );
+        } else if (turn === 2) {
+          stream.end(
+            assistantMessage(
+              model,
+              [
+                { type: "text", text: `MIDDLE_STEP ${"b".repeat(5000)}` },
+                { type: "toolCall", id: "c2", name: "ls", arguments: {} },
+              ],
+              "toolUse",
+            ),
+          );
+        } else {
+          stream.end(assistantMessage(model, [{ type: "text", text: finalReport }], "stop"));
+        }
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => [echoTool("ls")],
+      buildSystemPrompt: () => "parent prompt",
+    });
+
+    const result = await run({ description: "report", prompt: "analyze" });
+    expect(result.isError).not.toBe(true);
+    const text = toolContentText(result.content);
+    expect(text.startsWith("...\n")).toBe(true);
+    expect(text).toContain(finalReport);
+    expect(text.endsWith(finalReport)).toBe(true);
+    expect(text).not.toContain("EARLY_NARRATION_START");
+    expect(text.length).toBeLessThanOrEqual(8004);
+  });
+
+  it("strips tool-result images for non-vision subagents while preserving them for vision subagents (H37)", async () => {
+    const noVisionModel: Model = {
+      ...model,
+      id: "no-vision-child",
+      supportsImages: false,
+    };
+    const visionModel: Model = {
+      ...model,
+      id: "vision-child",
+      supportsImages: true,
+    };
+    const readImageTool: AgentTool = {
+      name: "read",
+      description: "read image",
+      parameters: { type: "object", properties: { path: { type: "string" } } },
+      execute: async () => ({
+        content: [
+          { type: "text", text: "shot.png — image/png, 10×10" },
+          { type: "image", mediaType: "image/png", path: "/tmp/shot.png" },
+        ],
+      }),
+    };
+
+    const runWith = async (child: Model) => {
+      let turn = 0;
+      let seenTurn2: LlmContext | undefined;
+      const run = createSubagentRunner({
+        cwd: process.cwd(),
+        model: child,
+        streamFn: (m, context) => {
+          turn += 1;
+          const stream = new AssistantEventStream();
+          if (turn === 1) {
+            stream.end(
+              assistantMessage(
+                m,
+                [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "shot.png" } }],
+                "toolUse",
+              ),
+            );
+          } else {
+            seenTurn2 = context;
+            stream.end(assistantMessage(m, [{ type: "text", text: "analyzed" }], "stop"));
+          }
+          return stream;
+        },
+        policy: typingPolicy(),
+        createTools: () => [readImageTool],
+        buildSystemPrompt: () => "parent prompt",
+      });
+      await run({ description: "img", prompt: "read shot.png" });
+      return seenTurn2?.messages.find((m) => m.role === "toolResult");
+    };
+
+    const nonVisionToolResult = await runWith(noVisionModel);
+    expect(nonVisionToolResult?.role).toBe("toolResult");
+    if (nonVisionToolResult?.role === "toolResult") {
+      expect(nonVisionToolResult.content).toEqual([
+        { type: "text", text: "shot.png — image/png, 10×10" },
+        { type: "text", text: "[图片已忽略：当前模型不支持图片]" },
+      ]);
+    }
+
+    const visionToolResult = await runWith(visionModel);
+    expect(visionToolResult?.role).toBe("toolResult");
+    if (visionToolResult?.role === "toolResult") {
+      expect(visionToolResult.content).toEqual([
+        { type: "text", text: "shot.png — image/png, 10×10" },
+        { type: "image", mediaType: "image/png", path: "/tmp/shot.png" },
+      ]);
+    }
+  });
 });

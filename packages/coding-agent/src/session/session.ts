@@ -7,7 +7,14 @@ import {
   type Model,
   type StreamFn,
 } from "@cletus/ai";
-import { Agent, type AgentEvent, type AgentMessage, type AgentTool } from "@cletus/agent";
+import {
+  Agent,
+  type AgentEvent,
+  type AgentMessage,
+  type AgentTool,
+  type PrepareRequestContext,
+  type PrepareRequestResult,
+} from "@cletus/agent";
 import type { CletusConfig, AuthStore } from "../config.js";
 import { cletusHome, resolveApiKey, resolveModel } from "../config.js";
 import type { PermissionPolicy } from "../permissions/policy.js";
@@ -56,6 +63,7 @@ export class AgentSession {
   private resources: Awaited<ReturnType<ResourceLoader["load"]>>;
   private readonly streamFn: StreamFn;
   private readonly persisted = new WeakSet<AgentMessage>();
+  private imageWarnedMessages = new WeakSet<AgentMessage>();
   private systemPrompt = "";
 
   private constructor(options: CreateSessionOptions, manager: SessionManager) {
@@ -72,6 +80,7 @@ export class AgentSession {
       maxTurns: options.config.maxTurns,
       maxAutoContinues: options.config.maxAutoContinues,
       getApiKey: (model) => resolveApiKey(options.config, options.auth, model),
+      convertToLlm: (messages) => this.toLlmMessages(messages),
       prepareRequest: (ctx) => this.prepareRequest(ctx),
       beforeToolCall: async (call, args) => this.beforeToolCall(call.name, args),
       afterToolCall: async (call, result) => {
@@ -131,12 +140,17 @@ export class AgentSession {
     return session;
   }
 
-  private toolsFor(cwd: string, excludeTask: boolean, policy: PermissionPolicy): AgentTool[] {
+  private toolsFor(
+    cwd: string,
+    excludeTask: boolean,
+    policy: PermissionPolicy,
+    model: Model = this.model,
+  ): AgentTool[] {
     const core = createCoreTools({
       cwd,
       policy,
       home: this.home,
-      model: this.model,
+      model,
       sessionId: this.manager.sessionId,
       webSearch: this.options.config.webSearch,
     });
@@ -160,10 +174,11 @@ export class AgentSession {
       });
     const subagent = createSubagentRunner({
       cwd,
-      model: this.model,
+      model,
       streamFn: this.streamFn,
       policy,
-      createTools: (childCwd, extra) => this.toolsFor(childCwd, extra.excludeTask, extra.policy),
+      createTools: (childCwd, extra) =>
+        this.toolsFor(childCwd, extra.excludeTask, extra.policy, extra.model ?? model),
       buildSystemPrompt: (tools, def) =>
         buildSystemPrompt({
           cwd,
@@ -269,15 +284,14 @@ export class AgentSession {
 
   /**
    * Non-vision models get a text placeholder instead of image references.
-   * Only touches messages when supportsImages is explicitly false; persisted
-   * messages keep their attachments so switching models restores them.
+   * Pure projection: only transforms outbound LLM payloads when supportsImages
+   * is explicitly false, keeping agent/persisted messages intact so switching
+   * models restores attachments without emitting notices on status refreshes.
    */
   private projectForModel(messages: AgentMessage[]): AgentMessage[] {
     if (this.model.supportsImages !== false) return messages;
-    let stripped = false;
-    const projected = messages.map((message) => {
+    return messages.map((message) => {
       if (message.role === "user" && message.images?.length) {
-        stripped = true;
         const { images: _images, ...rest } = message;
         return { ...rest, content: `${rest.content}\n[图片已忽略：当前模型不支持图片]` };
       }
@@ -285,7 +299,6 @@ export class AgentSession {
         message.role === "toolResult" &&
         message.content.some((block) => block.type === "image")
       ) {
-        stripped = true;
         // Keep the text summary: the path and dimensions are still useful for
         // a model that can shell out to an OCR tool instead.
         return {
@@ -299,27 +312,10 @@ export class AgentSession {
       }
       return message;
     });
-    if (stripped) {
-      this.options.onNotice?.("当前模型不支持图片，图片已忽略", "warn");
-    }
-    return projected;
   }
 
-  private async prepareRequest(ctx: {
-    systemPrompt: string;
-    messages: AgentMessage[];
-    tools: AgentTool[];
-    model: Model;
-  }): Promise<{ systemPrompt: string; messages: AgentMessage[] }> {
-    this.resources = await this.options.resources.load();
-    this.options.permissions.setReadOnlyRoots(this.resources.readOnlyRoots);
-    this.systemPrompt = buildSystemPrompt({
-      cwd: this.options.cwd,
-      tools: ctx.tools,
-      contextFiles: this.resources.contextFiles,
-      skills: this.resources.skills,
-    });
-    const converted = this.projectForModel(ctx.messages).map((message) =>
+  private toLlmMessages(messages: AgentMessage[]): LlmContext["messages"] {
+    return this.projectForModel(messages).map((message) =>
       message.role === "custom"
         ? {
             role: "user" as const,
@@ -328,6 +324,36 @@ export class AgentSession {
           }
         : message,
     );
+  }
+
+  private notifyIgnoredImages(messages: AgentMessage[]): void {
+    if (this.model.supportsImages !== false) return;
+    let hasUnwarnedImages = false;
+    for (const message of messages) {
+      const hasImage =
+        (message.role === "user" && Boolean(message.images?.length)) ||
+        (message.role === "toolResult" &&
+          message.content.some((block) => block.type === "image"));
+      if (hasImage && !this.imageWarnedMessages.has(message)) {
+        this.imageWarnedMessages.add(message);
+        hasUnwarnedImages = true;
+      }
+    }
+    if (hasUnwarnedImages) {
+      this.options.onNotice?.("当前模型不支持图片，图片已忽略", "warn");
+    }
+  }
+
+  private async prepareRequest(ctx: PrepareRequestContext): Promise<PrepareRequestResult> {
+    this.resources = await this.options.resources.load();
+    this.options.permissions.setReadOnlyRoots(this.resources.readOnlyRoots);
+    this.systemPrompt = buildSystemPrompt({
+      cwd: this.options.cwd,
+      tools: ctx.tools,
+      contextFiles: this.resources.contextFiles,
+      skills: this.resources.skills,
+    });
+    const converted = this.toLlmMessages(ctx.messages);
     const llm: LlmContext = {
       systemPrompt: this.systemPrompt,
       messages: converted,
@@ -346,6 +372,7 @@ export class AgentSession {
     ) {
       this.options.onCompaction?.({ type: "start" });
       const apiKey = resolveApiKey(this.options.config, this.options.auth, this.model);
+      const signal = (ctx as { signal?: AbortSignal }).signal;
       let result: Awaited<ReturnType<typeof compact>>;
       try {
         // The trigger above already decided; force so compact() does not
@@ -355,6 +382,7 @@ export class AgentSession {
           reserveTokens: reserve,
           force: true,
           ...(apiKey ? { apiKey } : {}),
+          ...(signal ? { signal } : {}),
         });
       } catch (error) {
         this.options.onCompaction?.({
@@ -364,34 +392,28 @@ export class AgentSession {
         throw error;
       }
       if ("skipped" in result) {
-        return { systemPrompt: this.systemPrompt, messages: this.projectForModel(ctx.messages) };
+        this.notifyIgnoredImages(ctx.messages);
+        return { systemPrompt: this.systemPrompt };
       }
       const projection = buildProjection(this.manager);
       this.agent.replaceProjection(projection.messages);
-      const messages = this.projectForModel(projection.messages);
+      this.notifyIgnoredImages(projection.messages);
       this.options.onCompaction?.({
         type: "done",
         tokensBefore: tokens,
         tokensAfter: estimateContextTokens({
           systemPrompt: this.systemPrompt,
-          messages: messages.map((message) =>
-            message.role === "custom"
-              ? {
-                  role: "user" as const,
-                  content: `[${message.customType}]\n${message.content}`,
-                  timestamp: message.timestamp,
-                }
-              : message,
-          ),
+          messages: this.toLlmMessages(projection.messages),
           tools: llm.tools,
         }),
       });
       return {
         systemPrompt: this.systemPrompt,
-        messages,
+        messages: projection.messages,
       };
     }
-    return { systemPrompt: this.systemPrompt, messages: this.projectForModel(ctx.messages) };
+    this.notifyIgnoredImages(ctx.messages);
+    return { systemPrompt: this.systemPrompt };
   }
 
   async prompt(text: string, images?: ImageAttachment[]): Promise<void> {
@@ -417,6 +439,9 @@ export class AgentSession {
 
   /** Returns true when the conversation was compacted, false when skipped. */
   async compact(instructions?: string): Promise<boolean> {
+    if (this.agent.state.isStreaming) {
+      throw new Error("Cannot compact while running");
+    }
     const apiKey = resolveApiKey(this.options.config, this.options.auth, this.model);
     const keepRecentTokens = this.options.config.compaction.keepRecentTokens;
     // Decide before announcing: a skipped compaction must not flash a
@@ -463,9 +488,15 @@ export class AgentSession {
   }
 
   async switchModel(model: Model): Promise<void> {
+    if (this.agent.state.isStreaming) {
+      throw new Error("Cannot switch model while running");
+    }
     await this.manager.appendModelChange(model.ref ?? `${model.provider}/${model.id}`);
     this.model = model;
+    this.imageWarnedMessages = new WeakSet<AgentMessage>();
     this.agent.setModel(model);
+    this.agent.replaceProjection(buildProjection(this.manager).messages);
+    this.refreshTools();
   }
 
   /**
@@ -510,15 +541,7 @@ export class AgentSession {
 
   getContextUsage(): { used: number; window: number } {
     const projection = buildProjection(this.manager).messages;
-    const messages: LlmContext["messages"] = this.projectForModel(projection).map((message) =>
-      message.role === "custom"
-        ? {
-            role: "user",
-            content: `[${message.customType}]\n${message.content}`,
-            timestamp: message.timestamp,
-          }
-        : message,
-    );
+    const messages: LlmContext["messages"] = this.toLlmMessages(projection);
     const tools = this.agent.state.tools.map((tool) => ({
       name: tool.name,
       description: tool.description,

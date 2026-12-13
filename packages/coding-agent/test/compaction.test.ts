@@ -647,4 +647,113 @@ describe("compaction", () => {
     expect(seenUserMessage).toContain("single-huge-prompt");
     await session.dispose();
   });
+
+  it("serializes assistant messages containing redacted_thinking blocks cleanly during compaction (H25)", async () => {
+    const manager = SessionManager.inMemory(process.cwd());
+    await manager.appendMessage(makeUser(`first goal ${"x".repeat(200)}`, 0));
+    await manager.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "redacted_thinking", data: "opaque-redacted-payload" } as unknown as never,
+        { type: "text", text: "clean assistant summary input" },
+      ],
+      provider: "anthropic",
+      model: "claude-sonnet",
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
+      stopReason: "stop",
+      timestamp: 1,
+    });
+    await manager.appendMessage(makeUser("recent question", 2));
+    await manager.appendMessage(makeAssistant("recent answer", 3));
+
+    let summarizerInput = "";
+    const streamFn: StreamFn = (_m, context): AssistantEventStream => {
+      summarizerInput = context.messages
+        .map((m) => (m.role === "user" ? m.content : ""))
+        .join("\n");
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(model, [{ type: "text", text: "## Goal\nsummarized" }], "stop"));
+      return stream;
+    };
+
+    const result = await compact(manager, model, streamFn, {
+      keepRecentTokens: 20000,
+      force: true,
+    });
+    expect("skipped" in result).toBe(false);
+    expect(summarizerInput).toContain("clean assistant summary input");
+    expect(summarizerInput).not.toContain("[tool undefined]");
+    expect(summarizerInput).not.toContain("opaque-redacted-payload");
+  });
+
+  it("forwards PrepareRequestContext.signal into auto-compaction when present (H29)", async () => {
+    const home = await makeTempDir();
+    const cwd = await makeTempDir();
+    const smallModel: Model = {
+      provider: "openai",
+      id: "fake",
+      baseUrl: "http://localhost",
+      contextWindow: 400,
+      maxOutputTokens: 100,
+    };
+    const manager = await SessionManager.create(cwd, { home });
+    await manager.appendMessage(makeUser(`old-turn ${"x".repeat(1200)}`, 0));
+    await manager.appendMessage(makeAssistant(`old-reply ${"y".repeat(1200)}`, 1));
+    await manager.appendMessage(makeUser("recent-turn", 2));
+    await manager.appendMessage(makeAssistant("recent-reply", 3));
+
+    let receivedSignal: AbortSignal | undefined;
+    const streamFn: StreamFn = (_m, _context, options): AssistantEventStream => {
+      receivedSignal = options?.signal;
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(smallModel, [{ type: "text", text: "## Goal\nok" }], "stop"));
+      return stream;
+    };
+
+    const config = createDefaultConfig();
+    config.compaction.reserveTokens = 100;
+    config.compaction.keepRecentTokens = 20;
+
+    const session = await AgentSession.create({
+      cwd,
+      home,
+      config,
+      auth: { keys: {} },
+      model: smallModel,
+      sessionManager: manager,
+      permissions: new PermissionPolicy({
+        cwd,
+        readOnlyRoots: [],
+        allowWrite: [],
+        yolo: true,
+        interactive: false,
+      }),
+      resources: new ResourceLoader(cwd, home),
+      streamFn,
+    });
+
+    const controller = new AbortController();
+    const prepareRequest = (
+      session as unknown as {
+        prepareRequest: (ctx: {
+          systemPrompt: string;
+          messages: AgentMessage[];
+          tools: unknown[];
+          model: Model;
+          signal?: AbortSignal;
+        }) => Promise<unknown>;
+      }
+    ).prepareRequest.bind(session);
+
+    await prepareRequest({
+      systemPrompt: "",
+      messages: buildProjection(manager).messages,
+      tools: [],
+      model: smallModel,
+      signal: controller.signal,
+    });
+
+    expect(receivedSignal).toBe(controller.signal);
+    await session.dispose();
+  });
 });

@@ -51,6 +51,8 @@ function isValidAssistantContentBlock(block: unknown): boolean {
         typeof block["thinking"] === "string" &&
         (block["signature"] === undefined || typeof block["signature"] === "string")
       );
+    case "redacted_thinking":
+      return typeof block["data"] === "string";
     case "toolCall":
       return (
         typeof block["id"] === "string" &&

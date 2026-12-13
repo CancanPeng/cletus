@@ -117,22 +117,40 @@ function splitArgs(input: string): string[] {
 
 export function expandTemplate(template: string, argsString: string): string {
   const args = splitArgs(argsString);
-  let result = template;
-  result = result.replace(/\$\{@:(\d+)(?::(\d+))?\}/g, (_match, startRaw: string, lenRaw?: string) => {
-    const start = Math.max(0, Number(startRaw) - 1);
-    const selected = lenRaw
-      ? args.slice(start, start + Number(lenRaw))
-      : args.slice(start);
-    return selected.join(" ");
-  });
-  result = result.replace(/\$\{(\d+):-([^}]*)\}/g, (_match, indexRaw: string, fallback: string) => {
-    const value = args[Number(indexRaw) - 1];
-    return value ? value : fallback;
-  });
-  result = result.replace(/\$\{@:-([^}]*)\}/g, (_match, fallback: string) =>
-    args.length > 0 ? args.join(" ") : fallback,
+  const allArgs = args.join(" ");
+  return template.replace(
+    /\$\{@:(\d+)(?::(\d+))?\}|\$\{(\d+):-([^}]*)\}|\$\{@:-([^}]*)\}|\$@|\$ARGUMENTS|\$([1-9])/g,
+    (
+      match,
+      sliceStart: string | undefined,
+      sliceLen: string | undefined,
+      posDefaultIndex: string | undefined,
+      posDefaultFallback: string | undefined,
+      allDefaultFallback: string | undefined,
+      posIndex: string | undefined,
+    ) => {
+      if (sliceStart !== undefined) {
+        const start = Math.max(0, Number(sliceStart) - 1);
+        const selected =
+          sliceLen !== undefined
+            ? args.slice(start, start + Number(sliceLen))
+            : args.slice(start);
+        return selected.join(" ");
+      }
+      if (posDefaultIndex !== undefined) {
+        const value = args[Number(posDefaultIndex) - 1];
+        return value ? value : (posDefaultFallback ?? "");
+      }
+      if (allDefaultFallback !== undefined) {
+        return args.length > 0 ? allArgs : allDefaultFallback;
+      }
+      if (posIndex !== undefined) {
+        return args[Number(posIndex) - 1] ?? "";
+      }
+      if (match === "$@" || match === "$ARGUMENTS") {
+        return allArgs;
+      }
+      return match;
+    },
   );
-  result = result.replace(/\$@|\$ARGUMENTS/g, args.join(" "));
-  result = result.replace(/\$([1-9])/g, (_match, indexRaw: string) => args[Number(indexRaw) - 1] ?? "");
-  return result;
 }

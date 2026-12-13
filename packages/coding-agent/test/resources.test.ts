@@ -127,6 +127,30 @@ describe("resources", () => {
     );
     expect(expandTemplate("${@:2:2}", "a b c d")).toBe("b c");
     expect(expandTemplate("${1:-fallback}", "")).toBe("fallback");
+    expect(expandTemplate("${@:-default}", "")).toBe("default");
+    expect(expandTemplate("${@:-}", "")).toBe("");
+  });
+
+  it("expands templates in a single pass without JS replacement tokens or nested re-expansion (H39)", () => {
+    // Dollar amounts ($100) must not have $1 re-expanded in a later pass.
+    expect(expandTemplate("Budget: $@", '"cost $100"')).toBe("Budget: cost $100");
+    expect(expandTemplate("Budget: $ARGUMENTS", '"cost $100"')).toBe("Budget: cost $100");
+
+    // JS String.prototype.replace special replacement patterns ($&, $$, $`, $') stay literal.
+    expect(expandTemplate("Prefix $@ Suffix", "\"$& $$ $` $'\"")).toBe(
+      "Prefix $& $$ $` $' Suffix",
+    );
+    expect(expandTemplate("Prefix $ARGUMENTS Suffix", "\"$& $$ $` $'\"")).toBe(
+      "Prefix $& $$ $` $' Suffix",
+    );
+
+    // Placeholders inside user arguments must never be re-expanded by subsequent passes.
+    expect(expandTemplate("First=$1 All=$@ Second=$2", '"$1 $2 $@ $ARGUMENTS ${2:-x}" secret')).toBe(
+      "First=$1 $2 $@ $ARGUMENTS ${2:-x} All=$1 $2 $@ $ARGUMENTS ${2:-x} secret Second=secret",
+    );
+    expect(expandTemplate("${@:1:1} and $2", '"$2" real')).toBe("$2 and real");
+    expect(expandTemplate("${1:-fallback}", '"$2" secret')).toBe("$2");
+    expect(expandTemplate("${@:-fallback}", '"$1 $& $$"')).toBe("$1 $& $$");
   });
 
   it("requires project trust for project skills and prompts", async () => {
