@@ -256,13 +256,24 @@ export function createSubagentRunner(deps: {
     }
 
     if (lastAssistant?.stopReason === "error") {
-      const detail = lastAssistant.errorMessage?.trim() || "Unknown error";
+      const rawDetail = lastAssistant.errorMessage?.trim();
       const prefix = req.signal?.aborted
-        ? detail.toLowerCase() !== "aborted"
-          ? `Subagent aborted: ${detail}`
+        ? rawDetail && rawDetail.toLowerCase() !== "aborted"
+          ? `Subagent aborted: ${rawDetail}`
           : "Subagent aborted"
-        : `Subagent error: ${detail}`;
+        : `Subagent error: ${rawDetail || "Unknown error"}`;
       const text = truncatedOutput ? `${prefix}\n\n${truncatedOutput}` : prefix;
+      return {
+        isError: true,
+        content: [{ type: "text", text }],
+        details,
+      };
+    }
+
+    if (req.signal?.aborted) {
+      const text = truncatedOutput
+        ? `Subagent aborted\n\n${truncatedOutput}`
+        : "Subagent aborted";
       return {
         isError: true,
         content: [{ type: "text", text }],

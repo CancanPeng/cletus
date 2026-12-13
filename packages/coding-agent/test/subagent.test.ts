@@ -1109,6 +1109,67 @@ export default function (api) {
     expect(abortRes.isError).toBe(true);
     expect(toolContentText(abortRes.content)).toMatch(/Subagent aborted/i);
     expect(toolContentText(abortRes.content)).not.toContain("Subagent produced no output");
+
+    // 4) Mid-tool abort exiting without a synthetic stopReason:"aborted" assistant message (H28/H37)
+    const cleanAbortController = new AbortController();
+    const runCleanAbort = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        const stream = new AssistantEventStream();
+        stream.end(
+          assistantMessage(
+            model,
+            [{ type: "toolCall", id: "c_term", name: "ls", arguments: {} }],
+            "toolUse",
+          ),
+        );
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => [
+        {
+          name: "ls",
+          description: "ls",
+          parameters: { type: "object", properties: {} },
+          execute: async () => {
+            cleanAbortController.abort();
+            return { content: [{ type: "text", text: "stopped" }], terminate: true };
+          },
+        },
+      ],
+      buildSystemPrompt: () => "parent prompt",
+    });
+    const cleanAbortRes = await runCleanAbort({
+      description: "clean-abort",
+      prompt: "run",
+      signal: cleanAbortController.signal,
+    });
+    expect(cleanAbortRes.isError).toBe(true);
+    expect(toolContentText(cleanAbortRes.content)).toBe("Subagent aborted");
+
+    // 5) Error assistant without errorMessage while signal is aborted does not append "Unknown error"
+    const silentAbortController = new AbortController();
+    const runSilentAbort = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: () => {
+        silentAbortController.abort();
+        const stream = new AssistantEventStream();
+        stream.fail(assistantMessage(model, [], "error"), "");
+        return stream;
+      },
+      policy: typingPolicy(),
+      createTools: () => [],
+      buildSystemPrompt: () => "parent prompt",
+    });
+    const silentAbortRes = await runSilentAbort({
+      description: "silent-abort",
+      prompt: "run",
+      signal: silentAbortController.signal,
+    });
+    expect(silentAbortRes.isError).toBe(true);
+    expect(toolContentText(silentAbortRes.content)).toBe("Subagent aborted");
   });
 
   it("appends a clear turn-limit notice and preserves final output when hitting the 30-turn cap (H37)", async () => {
