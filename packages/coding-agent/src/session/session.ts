@@ -175,6 +175,14 @@ export class AgentSession {
       getApiKey: (model) => resolveApiKey(this.options.config, this.options.auth, model),
       agents,
       resolveModel: (ref) => resolveModel(this.options.config, this.options.auth, ref),
+      ...(this.options.extensions
+        ? {
+            beforeToolCall: (toolName, args) =>
+              this.options.extensions!.beforeToolCall(toolName, args),
+            afterToolCall: (toolName, args, result) =>
+              this.options.extensions!.afterToolCall(toolName, args, result),
+          }
+        : {}),
     });
     return [
       ...core,
@@ -331,14 +339,19 @@ export class AgentSession {
     };
     const tokens = estimateContextTokens(llm);
     const reserve = this.options.config.compaction.reserveTokens;
-    if (shouldCompact(tokens, this.model, this.options.config.compaction)) {
+    const keepRecentTokens = this.options.config.compaction.keepRecentTokens;
+    if (
+      shouldCompact(tokens, this.model, this.options.config.compaction) &&
+      selectCut(this.manager.getBranch(), keepRecentTokens, { force: true }) > 0
+    ) {
       this.options.onCompaction?.({ type: "start" });
       const apiKey = resolveApiKey(this.options.config, this.options.auth, this.model);
+      let result: Awaited<ReturnType<typeof compact>>;
       try {
         // The trigger above already decided; force so compact() does not
         // re-check with a different (messages-only) token accounting.
-        await compact(this.manager, this.model, this.streamFn, {
-          keepRecentTokens: this.options.config.compaction.keepRecentTokens,
+        result = await compact(this.manager, this.model, this.streamFn, {
+          keepRecentTokens,
           reserveTokens: reserve,
           force: true,
           ...(apiKey ? { apiKey } : {}),
@@ -349,6 +362,9 @@ export class AgentSession {
           message: error instanceof Error ? error.message : String(error),
         });
         throw error;
+      }
+      if ("skipped" in result) {
+        return { systemPrompt: this.systemPrompt, messages: this.projectForModel(ctx.messages) };
       }
       const projection = buildProjection(this.manager);
       this.agent.replaceProjection(projection.messages);

@@ -15,22 +15,30 @@ export function createSubagentRunner(deps: {
   getApiKey?: (model: Model) => string | undefined;
   agents?: AgentDefinition[];
   resolveModel?: (ref: string) => Model;
+  beforeToolCall?: (
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<{ block?: boolean; reason?: string } | void>;
+  afterToolCall?: (
+    toolName: string,
+    args: Record<string, unknown>,
+    result: ToolResult,
+  ) => Promise<void>;
 }): (req: SubagentRequest) => Promise<ToolResult> {
   return async (req: SubagentRequest): Promise<ToolResult> => {
     const agents = deps.agents ?? builtinAgents();
     const typeName = req.subagentType ?? "general-purpose";
-    // A shadowing definition may have been filtered out (bad model ref);
-    // the builtin of the same name keeps untyped delegation working.
-    const def =
-      agents.find((a) => a.name === typeName) ??
-      builtinAgents().find((a) => a.name === typeName);
+    const def = agents.find((a) => a.name === typeName);
     if (!def) {
+      const available = agents.map((a) => a.name).join(", ");
       return {
         isError: true,
         content: [
           {
             type: "text",
-            text: `Unknown subagent type: ${typeName}. Available types: ${agents.map((a) => a.name).join(", ")}`,
+            text: available
+              ? `Unknown or disabled subagent type: ${typeName}. Available types: ${available}`
+              : `Unknown or disabled subagent type: ${typeName}. No subagent types are available.`,
           },
         ],
       };
@@ -75,11 +83,16 @@ export function createSubagentRunner(deps: {
       // a hard cap with no auto-continue batches.
       maxTurns: 30,
       maxAutoContinues: 0,
-      // Subagents are non-interactive: enforce the same permission model
-      // (writes/commands denied unless yolo or allowlisted).
+      // Subagents are non-interactive: run extension guardrails first, then
+      // enforce the same permission model (writes/commands denied unless yolo
+      // or allowlisted).
       beforeToolCall: async (call, args) => {
         const record =
-          args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+          args && typeof args === "object" && !Array.isArray(args)
+            ? (args as Record<string, unknown>)
+            : {};
+        const extension = await deps.beforeToolCall?.(call.name, record);
+        if (extension?.block) return extension;
         const permission = await policy.check(call.name, record);
         if (!permission.allow) {
           return permission.reason !== undefined
@@ -88,6 +101,13 @@ export function createSubagentRunner(deps: {
         }
         return undefined;
       },
+      ...(deps.afterToolCall
+        ? {
+            afterToolCall: async (call, result) => {
+              await deps.afterToolCall!(call.name, call.arguments, result);
+            },
+          }
+        : {}),
       ...(deps.getApiKey ? { getApiKey: deps.getApiKey } : {}),
     });
 

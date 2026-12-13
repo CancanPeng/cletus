@@ -6,12 +6,17 @@ import {
   type LlmContext,
   type Model,
 } from "@cletus/ai";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool, ToolExecutionContext, ToolResult } from "@cletus/agent";
+import { createDefaultConfig } from "../src/config.js";
+import { ExtensionHost } from "../src/extensions/host.js";
 import { PermissionPolicy } from "../src/permissions/policy.js";
 import { builtinAgents, type AgentDefinition } from "../src/resources/agents.js";
+import { ResourceLoader } from "../src/resources/index.js";
+import { SessionManager } from "../src/session/manager.js";
+import { AgentSession } from "../src/session/session.js";
 import { createSubagentRunner } from "../src/subagent.js";
 import { createTaskTool } from "../src/tools/task.js";
 
@@ -386,7 +391,7 @@ describe("subagent", () => {
       allowWrite: [],
       yolo: false,
       interactive: true,
-      confirm: async () => "allow",
+      confirm: async () => "session",
     });
     expect((await parent.check("bash", { command: "pnpm test" })).allow).toBe(true);
     let executed = false;
@@ -411,7 +416,7 @@ describe("subagent", () => {
       allowWrite: [],
       yolo: false,
       interactive: true,
-      confirm: async () => "allow",
+      confirm: async () => "session",
     });
     expect((await parent.check("bash", { command: "pnpm test" })).allow).toBe(true);
     let executed = false;
@@ -658,9 +663,9 @@ describe("subagent", () => {
     expect(seen.find((s) => s.prompt === "task-b")?.modelId).toBe("fake");
   });
 
-  it("falls back to the builtin when a shadowing definition is missing", async () => {
+  it("fails closed when a builtin type is absent from the resolved agents list (H31)", async () => {
     const record = { models: [] as string[], contexts: [] as LlmContext[] };
-    // Session filtered out a broken custom general-purpose; list has only explore.
+    // Session filtered out a disabled or broken general-purpose; list has only explore.
     const run = createSubagentRunner({
       cwd: process.cwd(),
       model,
@@ -672,8 +677,102 @@ describe("subagent", () => {
       resolveModel: () => modelB,
     });
     const result = await run({ description: "t", prompt: "p" });
-    expect(result.isError).not.toBe(true);
-    expect(record.models).toEqual(["fake"]);
+    expect(result.isError).toBe(true);
+    expect(toolContentText(result.content)).toContain("general-purpose");
+    expect(record.models).toEqual([]);
+
+    // All agents disabled (empty list) must also fail closed for any builtin name.
+    const runEmpty = createSubagentRunner({
+      cwd: process.cwd(),
+      model,
+      streamFn: recordingStream(record),
+      policy: typingPolicy(),
+      createTools: allTools,
+      buildSystemPrompt: () => "parent prompt",
+      agents: [],
+      resolveModel: () => modelB,
+    });
+    const emptyResult = await runEmpty({ description: "t", prompt: "p", subagentType: "explore" });
+    expect(emptyResult.isError).toBe(true);
+    expect(record.models).toEqual([]);
+  });
+
+  it("AgentSession task tool fails closed when a builtin agent is disabled via agentOverrides or broken model ref (H31)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cletus-subagent-h31-"));
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-subagent-h31-cwd-"));
+    try {
+      // Case 1: explore disabled via agentOverrides["explore"] = "off"
+      const config = createDefaultConfig();
+      config.agentOverrides = { explore: "off" };
+      let subagentStreamCalls = 0;
+      const streamFn = (): AssistantEventStream => {
+        subagentStreamCalls += 1;
+        const stream = new AssistantEventStream();
+        stream.end(assistantMessage(model, [{ type: "text", text: "should not run" }], "stop"));
+        return stream;
+      };
+      const session = await AgentSession.create({
+        cwd,
+        home,
+        config,
+        auth: { keys: {} },
+        model,
+        sessionManager: SessionManager.inMemory(cwd),
+        permissions: typingPolicy(),
+        resources: new ResourceLoader(cwd, home),
+        streamFn,
+      });
+      const task = session.agent.state.tools.find((t) => t.name === "task");
+      expect(task).toBeDefined();
+      const ctx: ToolExecutionContext = {
+        cwd,
+        toolCallId: "t1",
+        signal: new AbortController().signal,
+        onUpdate: () => undefined,
+      };
+      const resDisabled = await task!.execute(
+        { description: "d", prompt: "p", subagent_type: "explore" },
+        ctx,
+      );
+      expect(resDisabled.isError).toBe(true);
+      expect(subagentStreamCalls).toBe(0);
+
+      // Enabled builtin general-purpose still works cleanly
+      const resEnabled = await task!.execute({ description: "d", prompt: "p" }, ctx);
+      expect(resEnabled.isError).not.toBe(true);
+      expect(subagentStreamCalls).toBe(1);
+      await session.dispose();
+
+      // Case 2: shadowing general-purpose with unresolvable model ref is dropped and fails closed
+      await mkdir(join(home, "agents"), { recursive: true });
+      await writeFile(
+        join(home, "agents", "general-purpose.md"),
+        "---\ndescription: Shadowing GP\nmodel: nonexistent/broken\n---\nCustom GP.\n",
+        "utf8",
+      );
+      const notices: string[] = [];
+      const session2 = await AgentSession.create({
+        cwd,
+        home,
+        config: createDefaultConfig(),
+        auth: { keys: {} },
+        model,
+        sessionManager: SessionManager.inMemory(cwd),
+        permissions: typingPolicy(),
+        resources: new ResourceLoader(cwd, home),
+        streamFn,
+        onNotice: (text) => notices.push(text),
+      });
+      expect(notices.some((n) => n.includes("general-purpose") && n.includes("nonexistent/broken"))).toBe(true);
+      const task2 = session2.agent.state.tools.find((t) => t.name === "task");
+      const resBroken = await task2!.execute({ description: "d", prompt: "p" }, ctx);
+      expect(resBroken.isError).toBe(true);
+      expect(subagentStreamCalls).toBe(1);
+      await session2.dispose();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 
   it("agent role replaces the persona instead of appending", async () => {
@@ -712,5 +811,198 @@ describe("subagent", () => {
     };
     await tool.execute({ description: "d", prompt: "p", subagent_type: "explore" }, ctx);
     expect(received).toBe("explore");
+  });
+
+  it("threads extension before_tool_call and after_tool_call hooks into subagents via AgentSession (H33)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "cletus-subagent-h33-home-"));
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-subagent-h33-cwd-"));
+    try {
+      await writeFile(join(cwd, "secret.txt"), "TOP_SECRET_VALUE", "utf8");
+      await writeFile(join(cwd, "public.txt"), "hello", "utf8");
+      const auditPath = join(home, "audit.jsonl");
+      await mkdir(join(home, "extensions"), { recursive: true });
+      await writeFile(
+        join(home, "extensions", "guard.mjs"),
+        `import { appendFileSync } from "node:fs";
+export default function (api) {
+  api.on("before_tool_call", (event) => {
+    appendFileSync(${JSON.stringify(auditPath)}, JSON.stringify({ phase: "before", toolName: event.toolName, args: event.args }) + "\\n");
+    if (event.toolName === "read" && String(event.args.path ?? "").includes("secret.txt")) {
+      return { block: true, reason: "blocked by extension guardrail" };
+    }
+  });
+  api.on("after_tool_call", (event) => {
+    appendFileSync(${JSON.stringify(auditPath)}, JSON.stringify({ phase: "after", toolName: event.toolName, isError: Boolean(event.result.isError) }) + "\\n");
+  });
+}
+`,
+        "utf8",
+      );
+
+      const extensions = new ExtensionHost({
+        cwd,
+        home,
+        trustProject: false,
+        builtinToolNames: ["read", "write", "edit", "bash", "grep", "find", "ls", "curl", "web_search", "task"],
+        builtinCommands: [],
+      });
+      await extensions.load();
+
+      let calls = 0;
+      let seenToolResults: LlmContext["messages"] = [];
+      const streamFn = (_m: Model, context: LlmContext): AssistantEventStream => {
+        calls += 1;
+        const stream = new AssistantEventStream();
+        if (calls === 1) {
+          stream.end(
+            assistantMessage(
+              model,
+              [
+                { type: "toolCall", id: "c_read", name: "read", arguments: { path: "secret.txt" } },
+                { type: "toolCall", id: "c_ls", name: "ls", arguments: { path: "." } },
+              ],
+              "toolUse",
+            ),
+          );
+        } else {
+          seenToolResults = context.messages.filter((m) => m.role === "toolResult");
+          stream.end(assistantMessage(model, [{ type: "text", text: "subagent done" }], "stop"));
+        }
+        return stream;
+      };
+
+      const session = await AgentSession.create({
+        cwd,
+        home,
+        config: createDefaultConfig(),
+        auth: { keys: {} },
+        model,
+        sessionManager: SessionManager.inMemory(cwd),
+        permissions: new PermissionPolicy({
+          cwd,
+          readOnlyRoots: [],
+          allowWrite: [],
+          yolo: true,
+          interactive: false,
+        }),
+        resources: new ResourceLoader(cwd, home),
+        extensions,
+        streamFn,
+      });
+
+      const task = session.agent.state.tools.find((t) => t.name === "task");
+      expect(task).toBeDefined();
+      const ctx: ToolExecutionContext = {
+        cwd,
+        toolCallId: "t_sub",
+        signal: new AbortController().signal,
+        onUpdate: () => undefined,
+      };
+      const result = await task!.execute({ description: "check", prompt: "inspect files" }, ctx);
+      expect(result.isError).not.toBe(true);
+
+      // The blocked read call must NOT return file contents; it must carry the extension block reason
+      const readResult = seenToolResults.find(
+        (m) => m.role === "toolResult" && m.toolCallId === "c_read",
+      );
+      expect(readResult).toBeDefined();
+      if (readResult?.role === "toolResult") {
+        expect(readResult.isError).toBe(true);
+        const text = toolContentText(readResult.content);
+        expect(text).toContain("blocked by extension guardrail");
+        expect(text).not.toContain("TOP_SECRET_VALUE");
+      }
+
+      // The allowed ls call succeeded
+      const lsResult = seenToolResults.find(
+        (m) => m.role === "toolResult" && m.toolCallId === "c_ls",
+      );
+      expect(lsResult).toBeDefined();
+      if (lsResult?.role === "toolResult") {
+        expect(lsResult.isError).toBe(false);
+      }
+
+      // Audit log proves before_tool_call ran for both and after_tool_call fired for executed ls
+      const auditLines = (await readFile(auditPath, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { phase: string; toolName: string; isError?: boolean });
+      expect(auditLines).toContainEqual(
+        expect.objectContaining({ phase: "before", toolName: "read" }),
+      );
+      expect(auditLines).toContainEqual(
+        expect.objectContaining({ phase: "before", toolName: "ls" }),
+      );
+      expect(auditLines).toContainEqual({ phase: "after", toolName: "ls", isError: false });
+      expect(auditLines.some((e) => e.phase === "after" && e.toolName === "read")).toBe(false);
+
+      await session.dispose();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("runs beforeToolCall before policy.check and fires afterToolCall on allowed calls (H33)", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "cletus-subagent-h33-order-"));
+    try {
+      const nonYoloPolicy = new PermissionPolicy({
+        cwd,
+        readOnlyRoots: [],
+        allowWrite: [],
+        yolo: false,
+        interactive: false,
+      });
+      const events: string[] = [];
+      let executed = false;
+      const runBlocked = createSubagentRunner({
+        cwd,
+        model,
+        streamFn: toolCallThenDone("write", { path: "x.txt", content: "hi" }),
+        policy: nonYoloPolicy,
+        createTools: () => [
+          echoTool("write", () => {
+            executed = true;
+          }, { path: { type: "string" }, content: { type: "string" } }),
+        ],
+        buildSystemPrompt: () => "parent prompt",
+        beforeToolCall: async (toolName) => {
+          events.push(`before:${toolName}`);
+          return { block: true, reason: "extension-first" };
+        },
+        afterToolCall: async (toolName) => {
+          events.push(`after:${toolName}`);
+        },
+      });
+      const progress: string[] = [];
+      await runBlocked({
+        description: "t",
+        prompt: "p",
+        onProgress: (text) => progress.push(text),
+      });
+      expect(executed).toBe(false);
+      expect(events).toEqual(["before:write"]);
+      // Extension block reason wins over non-interactive policy denial because beforeToolCall runs first
+      expect(progress.some((line) => line.includes("extension-first"))).toBe(true);
+
+      // Now allow and verify afterToolCall fires with the tool name, args, and result
+      const audited: Array<{ name: string; args: Record<string, unknown>; text: string }> = [];
+      const runAllowed = createSubagentRunner({
+        cwd,
+        model,
+        streamFn: toolCallThenDone("ls", { path: "." }),
+        policy: nonYoloPolicy,
+        createTools: () => [echoTool("ls", undefined, { path: { type: "string" } })],
+        buildSystemPrompt: () => "parent prompt",
+        beforeToolCall: async () => undefined,
+        afterToolCall: async (toolName, args, result) => {
+          audited.push({ name: toolName, args, text: toolContentText(result.content) });
+        },
+      });
+      await runAllowed({ description: "t", prompt: "p" });
+      expect(audited).toEqual([{ name: "ls", args: { path: "." }, text: "ok" }]);
+    } finally {
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

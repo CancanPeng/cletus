@@ -1,6 +1,63 @@
+import type { ToolCallContent } from "@cletus/ai";
 import type { AgentMessage } from "@cletus/agent";
 import type { SessionEntry } from "./types.js";
 import type { SessionManager } from "./manager.js";
+
+const INTERRUPTED_TOOL_RESULT_TEXT =
+  "Tool call did not complete (interrupted or crashed before result was recorded)";
+
+function repairToolCallPairs(messages: AgentMessage[]): AgentMessage[] {
+  const repaired: AgentMessage[] = [];
+  let index = 0;
+  while (index < messages.length) {
+    const message = messages[index]!;
+    if (message.role === "toolResult") {
+      // Orphaned toolResult with no immediately preceding assistant toolCall turn.
+      index += 1;
+      continue;
+    }
+    repaired.push(message);
+    if (message.role === "assistant") {
+      const toolCalls = message.content.filter(
+        (block): block is ToolCallContent => block.type === "toolCall",
+      );
+      if (toolCalls.length > 0) {
+        const expectedIds = new Set(toolCalls.map((call) => call.id));
+        const answeredIds = new Set<string>();
+        let scan = index + 1;
+        while (scan < messages.length && messages[scan]?.role === "toolResult") {
+          const result = messages[scan]!;
+          if (
+            result.role === "toolResult" &&
+            expectedIds.has(result.toolCallId) &&
+            !answeredIds.has(result.toolCallId)
+          ) {
+            answeredIds.add(result.toolCallId);
+            repaired.push(result);
+          }
+          scan += 1;
+        }
+        for (const call of toolCalls) {
+          if (!answeredIds.has(call.id)) {
+            answeredIds.add(call.id);
+            repaired.push({
+              role: "toolResult",
+              toolCallId: call.id,
+              toolName: call.name,
+              content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT_TEXT }],
+              isError: true,
+              timestamp: message.timestamp,
+            });
+          }
+        }
+        index = scan;
+        continue;
+      }
+    }
+    index += 1;
+  }
+  return repaired;
+}
 
 export function buildProjection(
   manager: SessionManager,
@@ -60,5 +117,5 @@ export function buildProjection(
     for (const entry of branch) project(entry);
   }
 
-  return { messages, compaction: lastCompaction };
+  return { messages: repairToolCallPairs(messages), compaction: lastCompaction };
 }

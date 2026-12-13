@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, appendFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, appendFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -254,6 +254,17 @@ describe("image attachments", () => {
     // Append before create: the session replays the branch into the agent, so
     // messages added afterwards would never reach prepareRequest.
     await manager.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "call_1", name: "read", arguments: { path: "shot.png" } },
+      ],
+      provider: "openai",
+      model: "fake",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "toolUse",
+      timestamp: 0,
+    });
+    await manager.appendMessage({
       role: "toolResult",
       toolCallId: "call_1",
       toolName: "read",
@@ -368,5 +379,317 @@ describe("image attachments", () => {
     const after = session.agent.state.tools.find((tool) => tool.name === "task");
     expect(after?.description).toContain("- latecomer:");
     await session.dispose();
+  });
+});
+
+describe("buildProjection toolCall/toolResult repair (H35)", () => {
+  const assistantToolCalls = (
+    calls: Array<{ id: string; name: string }>,
+    timestamp = 10,
+  ): AgentMessage => ({
+    role: "assistant",
+    content: calls.map((call) => ({
+      type: "toolCall" as const,
+      id: call.id,
+      name: call.name,
+      arguments: {},
+    })),
+    provider: "openai",
+    model: "fake",
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+    stopReason: "toolUse",
+    timestamp,
+  });
+
+  const toolResultMsg = (
+    toolCallId: string,
+    toolName: string,
+    text = "ok",
+    timestamp = 11,
+  ): AgentMessage => ({
+    role: "toolResult",
+    toolCallId,
+    toolName,
+    content: [{ type: "text", text }],
+    isError: false,
+    timestamp,
+  });
+
+  it("synthesizes an error toolResult for an unanswered toolCall at end of history", async () => {
+    const manager = SessionManager.inMemory(process.cwd());
+    await manager.appendMessage(user("run tests"));
+    await manager.appendMessage(assistantToolCalls([{ id: "call_1", name: "bash" }], 42));
+
+    const { messages } = buildProjection(manager);
+    expect(messages).toHaveLength(3);
+    expect(messages[2]).toMatchObject({
+      role: "toolResult",
+      toolCallId: "call_1",
+      toolName: "bash",
+      isError: true,
+    });
+    if (messages[2]?.role === "toolResult") {
+      expect(messages[2].content[0]).toMatchObject({
+        type: "text",
+        text: expect.stringMatching(/did not complete|interrupted/i),
+      });
+    }
+  });
+
+  it("synthesizes missing toolResults immediately after existing results before the next user message", async () => {
+    const manager = SessionManager.inMemory(process.cwd());
+    await manager.appendMessage(user("do two things"));
+    await manager.appendMessage(
+      assistantToolCalls([
+        { id: "call_a", name: "read" },
+        { id: "call_b", name: "bash" },
+      ]),
+    );
+    await manager.appendMessage(toolResultMsg("call_a", "read", "file contents"));
+    await manager.appendMessage(user("continue please"));
+
+    const { messages } = buildProjection(manager);
+    expect(messages.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "toolResult",
+      "user",
+    ]);
+    expect(messages[2]).toMatchObject({
+      role: "toolResult",
+      toolCallId: "call_a",
+      isError: false,
+    });
+    expect(messages[3]).toMatchObject({
+      role: "toolResult",
+      toolCallId: "call_b",
+      toolName: "bash",
+      isError: true,
+    });
+    expect(messages[4]).toMatchObject({ role: "user", content: "continue please" });
+  });
+
+  it("drops orphaned and mismatched toolResult messages", async () => {
+    const manager = SessionManager.inMemory(process.cwd());
+    // Orphan at start of history (e.g. preceding assistant line was corrupted)
+    await manager.appendMessage(toolResultMsg("orphan_start", "read", "stale"));
+    await manager.appendMessage(user("hi"));
+    // Orphan after a user message
+    await manager.appendMessage(toolResultMsg("orphan_after_user", "bash", "stale"));
+    await manager.appendMessage(assistantToolCalls([{ id: "call_real", name: "ls" }]));
+    // Mismatched toolResult + real toolResult + duplicate toolResult
+    await manager.appendMessage(toolResultMsg("wrong_id", "ls", "wrong"));
+    await manager.appendMessage(toolResultMsg("call_real", "ls", "real"));
+    await manager.appendMessage(toolResultMsg("call_real", "ls", "dup"));
+    await manager.appendMessage(user("done"));
+
+    const { messages } = buildProjection(manager);
+    expect(messages.map((m) => m.role)).toEqual(["user", "assistant", "toolResult", "user"]);
+    expect(messages[2]).toMatchObject({
+      role: "toolResult",
+      toolCallId: "call_real",
+      isError: false,
+      content: [{ type: "text", text: "real" }],
+    });
+  });
+});
+
+describe("SessionManager JSONL crash recovery (H36)", () => {
+  it("skips malformed session entries with missing or invalid payload fields", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    const manager = await SessionManager.create(cwd, { home });
+    await manager.appendMessage(user("hello"));
+    await manager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "world" }],
+      provider: "openai",
+      model: "fake",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+
+    const malformed = [
+      JSON.stringify({ type: "message" }),
+      JSON.stringify({
+        type: "message",
+        id: "bad1",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: { role: "bogus", content: "x", timestamp: 1 },
+      }),
+      JSON.stringify({
+        type: "message",
+        id: "bad2",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+        message: { role: "assistant", content: "not-an-array" },
+      }),
+      JSON.stringify({
+        type: "compaction",
+        id: "bad3",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+      JSON.stringify({
+        type: "model_change",
+        id: "bad4",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+      JSON.stringify({
+        type: "custom",
+        id: "bad5",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+      JSON.stringify({
+        type: "unknown_type",
+        id: "bad6",
+        parentId: null,
+        timestamp: "2026-01-01T00:00:00.000Z",
+      }),
+    ];
+    await appendFile(manager.filePath!, `${malformed.join("\n")}\n`, "utf8");
+
+    const opened = await SessionManager.open(manager.filePath!);
+    expect(opened.getBranch()).toHaveLength(2);
+    expect(buildProjection(opened).messages).toHaveLength(2);
+    const infos = await SessionManager.list(cwd, { home });
+    expect(infos[0]?.messageCount).toBe(2);
+  });
+
+  it("cleanly terminates an unterminated trailing partial line so future appends are not glued", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    const manager = await SessionManager.create(cwd, { home });
+    await manager.appendMessage(user("first"));
+    await manager.appendMessage(user("second"));
+    // Simulate crash mid-write without a trailing newline
+    await appendFile(manager.filePath!, '{"type":"message","id":"partial', "utf8");
+
+    const opened = await SessionManager.open(manager.filePath!);
+    expect(opened.getBranch()).toHaveLength(2);
+
+    await opened.appendMessage(user("third"));
+    const reopened = await SessionManager.open(manager.filePath!);
+    const contents = reopened
+      .getBranch()
+      .map((entry) => (entry.type === "message" && entry.message.role === "user" ? entry.message.content : ""));
+    expect(contents).toEqual(["first", "second", "third"]);
+  });
+
+  it("cleanly terminates an unterminated valid trailing line before the next append", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    const manager = await SessionManager.create(cwd, { home });
+    const first = await manager.appendMessage(user("first"));
+    // Append a valid entry without trailing newline
+    await appendFile(
+      manager.filePath!,
+      JSON.stringify({
+        type: "message",
+        id: "second01",
+        parentId: first.id,
+        timestamp: new Date().toISOString(),
+        message: user("second"),
+      }),
+      "utf8",
+    );
+
+    const opened = await SessionManager.open(manager.filePath!);
+    expect(opened.getBranch()).toHaveLength(2);
+    await opened.appendMessage(user("third"));
+
+    const reopened = await SessionManager.open(manager.filePath!);
+    const contents = reopened
+      .getBranch()
+      .map((entry) => (entry.type === "message" && entry.message.role === "user" ? entry.message.content : ""));
+    expect(contents).toEqual(["first", "second", "third"]);
+  });
+
+  it("re-links orphaned children across a skipped mid-file corrupt line without losing earlier history", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    const manager = await SessionManager.create(cwd, { home });
+    await manager.appendMessage(user("msg-1"));
+    await manager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "ans-1" }],
+      provider: "openai",
+      model: "fake",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "stop",
+      timestamp: 2,
+    });
+    await manager.appendMessage(user("msg-2-will-corrupt"));
+    await manager.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "ans-2" }],
+      provider: "openai",
+      model: "fake",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "stop",
+      timestamp: 4,
+    });
+    await manager.appendMessage(user("msg-3"));
+
+    // Corrupt line 3 (index 3 in lines: 0=header, 1=msg-1, 2=ans-1, 3=msg-2, 4=ans-2, 5=msg-3)
+    const raw = await readFile(manager.filePath!, "utf8");
+    const lines = raw.trimEnd().split("\n");
+    lines[3] = "{corrupt-mid-file-line";
+    await writeFile(manager.filePath!, `${lines.join("\n")}\n`, "utf8");
+
+    const opened = await SessionManager.open(manager.filePath!);
+    const branch = opened.getBranch();
+    expect(branch).toHaveLength(4);
+    const projected = buildProjection(opened).messages;
+    expect(projected.map((m) => (m.role === "user" ? m.content : m.role))).toEqual([
+      "msg-1",
+      "assistant",
+      "assistant",
+      "msg-3",
+    ]);
+  });
+
+  it("recovers when a corrupt mid-file assistant toolCall leaves an orphaned toolResult", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    const manager = await SessionManager.create(cwd, { home });
+    await manager.appendMessage(user("start"));
+    await manager.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "call_lost", name: "read", arguments: {} }],
+      provider: "openai",
+      model: "fake",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "toolUse",
+      timestamp: 2,
+    });
+    await manager.appendMessage({
+      role: "toolResult",
+      toolCallId: "call_lost",
+      toolName: "read",
+      content: [{ type: "text", text: "orphaned output" }],
+      isError: false,
+      timestamp: 3,
+    });
+    await manager.appendMessage(user("after"));
+
+    // Corrupt the assistant toolCall entry (line index 2)
+    const raw = await readFile(manager.filePath!, "utf8");
+    const lines = raw.trimEnd().split("\n");
+    lines[2] = JSON.stringify({ type: "message" });
+    await writeFile(manager.filePath!, `${lines.join("\n")}\n`, "utf8");
+
+    const opened = await SessionManager.open(manager.filePath!);
+    expect(opened.getBranch()).toHaveLength(3);
+    const projected = buildProjection(opened).messages;
+    expect(projected.map((m) => (m.role === "user" ? m.content : m.role))).toEqual([
+      "start",
+      "after",
+    ]);
   });
 });

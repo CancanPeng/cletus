@@ -33,9 +33,152 @@ function legacySessionDir(cwd: string, home: string): string {
   return join(home, "sessions", `--${legacyEncodeCwd(cwd)}--`);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isValidAssistantContentBlock(block: unknown): boolean {
+  if (!isPlainObject(block) || typeof block["type"] !== "string") return false;
+  switch (block["type"]) {
+    case "text":
+      return typeof block["text"] === "string";
+    case "thinking":
+      return (
+        typeof block["thinking"] === "string" &&
+        (block["signature"] === undefined || typeof block["signature"] === "string")
+      );
+    case "toolCall":
+      return (
+        typeof block["id"] === "string" &&
+        typeof block["name"] === "string" &&
+        isPlainObject(block["arguments"])
+      );
+    default:
+      return false;
+  }
+}
+
+function isValidToolContentBlock(block: unknown): boolean {
+  if (!isPlainObject(block) || typeof block["type"] !== "string") return false;
+  switch (block["type"]) {
+    case "text":
+      return typeof block["text"] === "string";
+    case "image":
+      return (
+        (block["mediaType"] === "image/png" || block["mediaType"] === "image/jpeg") &&
+        typeof block["path"] === "string"
+      );
+    default:
+      return false;
+  }
+}
+
+function isValidAgentMessage(value: unknown): value is AgentMessage {
+  if (!isPlainObject(value) || typeof value["role"] !== "string") return false;
+  if (typeof value["timestamp"] !== "number" || !Number.isFinite(value["timestamp"])) return false;
+  switch (value["role"]) {
+    case "system":
+      return typeof value["content"] === "string";
+    case "user":
+      if (typeof value["content"] !== "string") return false;
+      if (value["images"] !== undefined) {
+        if (!Array.isArray(value["images"])) return false;
+        for (const image of value["images"]) {
+          if (
+            !isPlainObject(image) ||
+            (image["mediaType"] !== "image/png" && image["mediaType"] !== "image/jpeg") ||
+            typeof image["path"] !== "string"
+          ) {
+            return false;
+          }
+        }
+      }
+      return true;
+    case "assistant": {
+      if (
+        !Array.isArray(value["content"]) ||
+        !value["content"].every(isValidAssistantContentBlock) ||
+        typeof value["provider"] !== "string" ||
+        typeof value["model"] !== "string" ||
+        typeof value["stopReason"] !== "string"
+      ) {
+        return false;
+      }
+      if (value["errorMessage"] !== undefined && typeof value["errorMessage"] !== "string") {
+        return false;
+      }
+      const usage = value["usage"];
+      if (!isPlainObject(usage)) return false;
+      return (
+        typeof usage["input"] === "number" &&
+        typeof usage["output"] === "number" &&
+        typeof usage["cacheRead"] === "number" &&
+        typeof usage["cacheWrite"] === "number" &&
+        typeof usage["totalTokens"] === "number"
+      );
+    }
+    case "toolResult":
+      return (
+        typeof value["toolCallId"] === "string" &&
+        typeof value["toolName"] === "string" &&
+        Array.isArray(value["content"]) &&
+        value["content"].every(isValidToolContentBlock) &&
+        typeof value["isError"] === "boolean"
+      );
+    case "custom":
+      return (
+        typeof value["customType"] === "string" &&
+        typeof value["content"] === "string" &&
+        (value["display"] === undefined || typeof value["display"] === "boolean")
+      );
+    default:
+      return false;
+  }
+}
+
 function isSessionEntry(value: unknown): value is SessionEntry {
-  if (!value || typeof value !== "object" || !("type" in value)) return false;
-  return typeof value.type === "string";
+  if (!isPlainObject(value) || typeof value["type"] !== "string") return false;
+  if (value["type"] === "session") {
+    return (
+      typeof value["version"] === "number" &&
+      isNonEmptyString(value["id"]) &&
+      typeof value["timestamp"] === "string" &&
+      typeof value["cwd"] === "string" &&
+      (value["parentSession"] === undefined || typeof value["parentSession"] === "string")
+    );
+  }
+  if (
+    !isNonEmptyString(value["id"]) ||
+    (value["parentId"] !== null && typeof value["parentId"] !== "string") ||
+    typeof value["timestamp"] !== "string"
+  ) {
+    return false;
+  }
+  switch (value["type"]) {
+    case "message":
+      return isValidAgentMessage(value["message"]);
+    case "model_change":
+      return isNonEmptyString(value["ref"]);
+    case "compaction":
+      return (
+        typeof value["summary"] === "string" &&
+        isNonEmptyString(value["firstKeptEntryId"]) &&
+        typeof value["tokensBefore"] === "number" &&
+        Number.isFinite(value["tokensBefore"])
+      );
+    case "custom":
+      return (
+        typeof value["customType"] === "string" &&
+        "data" in value &&
+        value["data"] !== undefined
+      );
+    default:
+      return false;
+  }
 }
 
 export class SessionManager {
@@ -115,6 +258,21 @@ export class SessionManager {
     if (!header || header.type !== "session") {
       throw new Error("Invalid session file: missing header");
     }
+    if (text.length > 0 && !text.endsWith("\n")) {
+      // Ensure a crashed/unterminated trailing line never glues onto future appends.
+      await appendFile(filePath, "\n", "utf8");
+    }
+    const validIds = new Set(entries.map((entry) => entry.id));
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]!;
+      if (entry.type !== "session" && entry.parentId !== null && !validIds.has(entry.parentId)) {
+        const fallbackParent = index > 0 ? entries[index - 1]!.id : null;
+        process.stderr.write(
+          `Warning: re-linking orphaned entry ${entry.id} (missing parent ${entry.parentId}) in ${filePath}\n`,
+        );
+        entries[index] = { ...entry, parentId: fallbackParent };
+      }
+    }
     const home = process.env["CLETUS_HOME"] ?? join(homedir(), ".cletus");
     const manager = new SessionManager(header.cwd, home, header.id, filePath);
     manager.entries = entries;
@@ -166,11 +324,11 @@ export class SessionManager {
         let firstUserText = "";
         for (const line of lines.slice(1)) {
           try {
-            const entry = JSON.parse(line) as SessionEntry;
-            if (entry.type !== "message") continue;
+            const parsed: unknown = JSON.parse(line);
+            if (!isSessionEntry(parsed) || parsed.type !== "message") continue;
             messageCount += 1;
-            if (!firstUserText && entry.message.role === "user") {
-              firstUserText = entry.message.content;
+            if (!firstUserText && parsed.message.role === "user") {
+              firstUserText = parsed.message.content;
             }
           } catch {
             // skip corrupt line
@@ -331,6 +489,7 @@ export class SessionManager {
   getBranch(leafId: string | null = this.leaf): SessionEntry[] {
     if (!leafId) return [];
     const byId = new Map(this.entries.map((entry) => [entry.id, entry]));
+    const indexById = new Map(this.entries.map((entry, idx) => [entry.id, idx]));
     const branch: SessionEntry[] = [];
     let current: string | null = leafId;
     const seen = new Set<string>();
@@ -340,6 +499,15 @@ export class SessionManager {
       const entry = byId.get(current);
       if (!entry) {
         process.stderr.write(`Warning: missing parent ${current} in session\n`);
+        const child = branch[branch.length - 1];
+        const childIdx = child ? indexById.get(child.id) : undefined;
+        if (childIdx !== undefined && childIdx > 0) {
+          const prev = this.entries[childIdx - 1];
+          if (prev && !seen.has(prev.id)) {
+            current = prev.id;
+            continue;
+          }
+        }
         break;
       }
       branch.push(entry);

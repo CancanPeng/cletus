@@ -1,15 +1,52 @@
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   AssistantEventStream,
   assistantMessage,
+  estimateContextTokens,
   type AssistantMessage,
+  type LlmContext,
   type Model,
   type StreamFn,
+  type StreamOptions,
 } from "@cletus/ai";
 import type { AgentMessage } from "@cletus/agent";
 import { SessionManager } from "../src/session/manager.js";
 import { buildProjection } from "../src/session/context.js";
 import { compact, selectCut } from "../src/session/compaction.js";
+import { AgentSession, type CompactionProgress } from "../src/session/session.js";
+import { createDefaultConfig } from "../src/config.js";
+import { PermissionPolicy } from "../src/permissions/policy.js";
+import { ResourceLoader } from "../src/resources/index.js";
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "cletus-compact-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const makeUser = (content: string, timestamp: number): AgentMessage => ({
+  role: "user",
+  content,
+  timestamp,
+});
+
+const makeAssistant = (text: string, timestamp: number): AgentMessage => ({
+  role: "assistant",
+  content: [{ type: "text", text }],
+  provider: "openai",
+  model: "fake",
+  usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+  stopReason: "stop",
+  timestamp,
+});
 
 const model: Model = {
   provider: "openai",
@@ -247,5 +284,367 @@ describe("compaction", () => {
     expect("skipped" in result).toBe(false);
     expect(summaryInput).toContain("[attached image: shot.png]");
     expect(summaryInput).not.toContain("/x/shot.png");
+  });
+
+  it("carries previous summary forward and never resurrects compacted history across 2nd and 3rd forced compactions", async () => {
+    const manager = SessionManager.inMemory(process.cwd());
+    for (let i = 0; i < 10; i += 1) {
+      await manager.appendMessage(
+        i % 2 === 0
+          ? makeUser(`msg-${i} ${"a".repeat(120)}`, i)
+          : makeAssistant(`reply-${i} ${"b".repeat(120)}`, i),
+      );
+    }
+
+    const inputs: string[] = [];
+    let count = 0;
+    const streamFn: StreamFn = (_model, context): AssistantEventStream => {
+      count += 1;
+      const input = context.messages.map((m) => (m.role === "user" ? m.content : "")).join("\n");
+      inputs.push(input);
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(model, [{ type: "text", text: `## Goal\nsummary-${count}` }], "stop"));
+      return stream;
+    };
+
+    // 1st forced compaction: summarizes 0..7, keeps 8..9
+    const r1 = await compact(manager, model, streamFn, { keepRecentTokens: 20000, force: true });
+    expect("skipped" in r1).toBe(false);
+    expect(inputs[0]).toContain("msg-0");
+    expect(inputs[0]).not.toContain("msg-8");
+
+    // Immediate repeated forced compaction with only 1 exchange kept must skip
+    expect(selectCut(manager.getBranch(), 20000, { force: true })).toBe(-1);
+    const r1Again = await compact(manager, model, streamFn, { keepRecentTokens: 20000, force: true });
+    expect("skipped" in r1Again).toBe(true);
+    expect(inputs).toHaveLength(1);
+
+    // Add 4 more messages (10..13) and run 2nd forced compaction
+    for (let i = 10; i < 14; i += 1) {
+      await manager.appendMessage(
+        i % 2 === 0
+          ? makeUser(`msg-${i} ${"a".repeat(120)}`, i)
+          : makeAssistant(`reply-${i} ${"b".repeat(120)}`, i),
+      );
+    }
+    const r2 = await compact(manager, model, streamFn, { keepRecentTokens: 20000, force: true });
+    expect("skipped" in r2).toBe(false);
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toContain("summary-1");
+    expect(inputs[1]).toContain("msg-8");
+    expect(inputs[1]).toContain("msg-10");
+    expect(inputs[1]).not.toContain("msg-0");
+    expect(inputs[1]).not.toContain("msg-6");
+    expect(inputs[1]).not.toContain("msg-12");
+
+    // Projection after 2nd compaction keeps only summary-2 and 12..13
+    const p2 = buildProjection(manager);
+    const p2Text = JSON.stringify(p2.messages);
+    expect(p2Text).toContain("summary-2");
+    expect(p2Text).toContain("msg-12");
+    expect(p2Text).not.toContain("msg-0");
+    expect(p2Text).not.toContain("msg-8");
+
+    // Add 4 more messages (14..17) and run 3rd forced compaction
+    for (let i = 14; i < 18; i += 1) {
+      await manager.appendMessage(
+        i % 2 === 0
+          ? makeUser(`msg-${i} ${"a".repeat(120)}`, i)
+          : makeAssistant(`reply-${i} ${"b".repeat(120)}`, i),
+      );
+    }
+    const r3 = await compact(manager, model, streamFn, { keepRecentTokens: 20000, force: true });
+    expect("skipped" in r3).toBe(false);
+    expect(inputs).toHaveLength(3);
+    expect(inputs[2]).toContain("summary-2");
+    expect(inputs[2]).toContain("msg-12");
+    expect(inputs[2]).toContain("msg-14");
+    expect(inputs[2]).not.toContain("msg-0");
+    expect(inputs[2]).not.toContain("msg-8");
+    expect(inputs[2]).not.toContain("msg-10");
+    expect(inputs[2]).not.toContain("msg-16");
+
+    const p3 = buildProjection(manager);
+    const p3Text = JSON.stringify(p3.messages);
+    expect(p3Text).toContain("summary-3");
+    expect(p3Text).toContain("msg-16");
+    expect(p3Text).not.toContain("msg-12");
+    expect(p3Text).not.toContain("msg-0");
+  });
+
+  it("carries previous summary forward and never cuts before previousFirstKeptIndex when cut <= previousCompactionIndex", async () => {
+    const manager = SessionManager.inMemory(process.cwd());
+    const entries = [];
+    for (let i = 0; i < 12; i += 1) {
+      entries.push(
+        await manager.appendMessage(
+          i % 2 === 0
+            ? makeUser(`turn-${i} ${"x".repeat(80)}`, i)
+            : makeAssistant(`ans-${i} ${"y".repeat(80)}`, i),
+        ),
+      );
+    }
+    // Compaction 1 keeps entries[6..11]; compaction entry itself sits at index 12.
+    await manager.appendCompaction("## Goal\nprior-summary-v1", entries[6]!.id, 500);
+
+    let capturedInput = "";
+    const streamFn: StreamFn = (_model, context): AssistantEventStream => {
+      capturedInput = context.messages
+        .map((m) => (m.role === "user" ? m.content : ""))
+        .join("\n");
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(model, [{ type: "text", text: "## Goal\nprior-summary-v2" }], "stop"));
+      return stream;
+    };
+
+    // Forced compaction cuts at entries[10] (index 10 <= previousCompactionIndex 12,
+    // and >= previousFirstKeptIndex 6).
+    const cut = selectCut(manager.getBranch(), 20000, { force: true });
+    expect(cut).toBe(10);
+
+    const result = await compact(manager, model, streamFn, {
+      keepRecentTokens: 20000,
+      force: true,
+    });
+    expect("skipped" in result).toBe(false);
+    expect(capturedInput).toContain("prior-summary-v1");
+    expect(capturedInput).toContain("turn-6");
+    expect(capturedInput).toContain("turn-8");
+    expect(capturedInput).not.toContain("turn-0");
+    expect(capturedInput).not.toContain("turn-4");
+    expect(capturedInput).not.toContain("turn-10");
+
+    const projection = buildProjection(manager);
+    const projectedText = JSON.stringify(projection.messages);
+    expect(projectedText).toContain("prior-summary-v2");
+    expect(projectedText).toContain("turn-10");
+    expect(projectedText).not.toContain("turn-6");
+    expect(projectedText).not.toContain("turn-0");
+  });
+
+  it("runs auto-compaction strictly on the active projection window across 2nd and 3rd compactions", async () => {
+    const smallModel: Model = {
+      provider: "openai",
+      id: "fake",
+      baseUrl: "http://localhost",
+      contextWindow: 1000,
+      maxOutputTokens: 200,
+    };
+    const manager = SessionManager.inMemory(process.cwd());
+    // Push well past contextWindow (1000 - 200 = 800) with early turns
+    for (let i = 0; i < 8; i += 1) {
+      await manager.appendMessage(
+        i % 2 === 0
+          ? makeUser(`phase1-${i} ${"x".repeat(480)}`, i)
+          : makeAssistant(`phase1-ans-${i} ${"y".repeat(480)}`, i),
+      );
+    }
+    await manager.appendMessage(makeUser("keep-tail-u1", 8));
+    await manager.appendMessage(makeAssistant("keep-tail-a1", 9));
+
+    const inputs: string[] = [];
+    let num = 0;
+    const streamFn: StreamFn = (_m, context): AssistantEventStream => {
+      num += 1;
+      inputs.push(context.messages.map((m) => (m.role === "user" ? m.content : "")).join("\n"));
+      const stream = new AssistantEventStream();
+      stream.end(
+        assistantMessage(smallModel, [{ type: "text", text: `## Goal\nauto-summary-${num}` }], "stop"),
+      );
+      return stream;
+    };
+
+    // 1st auto-compaction
+    const r1 = await compact(manager, smallModel, streamFn, {
+      keepRecentTokens: 40,
+      reserveTokens: 200,
+    });
+    expect("skipped" in r1).toBe(false);
+
+    // Active window is now tiny (auto-summary-1 + keep-tail-u1/a1).
+    // A second auto-compaction must SKIP even though compacted phase1 messages are huge.
+    const rSkip = await compact(manager, smallModel, streamFn, {
+      keepRecentTokens: 40,
+      reserveTokens: 200,
+    });
+    expect("skipped" in rSkip).toBe(true);
+    expect(inputs).toHaveLength(1);
+
+    // Grow active window past threshold again for 2nd auto-compaction
+    for (let i = 10; i < 18; i += 1) {
+      await manager.appendMessage(
+        i % 2 === 0
+          ? makeUser(`phase2-${i} ${"x".repeat(480)}`, i)
+          : makeAssistant(`phase2-ans-${i} ${"y".repeat(480)}`, i),
+      );
+    }
+    await manager.appendMessage(makeUser("keep-tail-u2", 18));
+    await manager.appendMessage(makeAssistant("keep-tail-a2", 19));
+
+    const r2 = await compact(manager, smallModel, streamFn, {
+      keepRecentTokens: 40,
+      reserveTokens: 200,
+    });
+    expect("skipped" in r2).toBe(false);
+    if (!("skipped" in r2) && !("skipped" in r1)) {
+      // tokensBefore on 2nd compaction must exclude phase1 history
+      expect(r2.tokensBefore).toBeLessThan(r1.tokensBefore + 500);
+    }
+    expect(inputs).toHaveLength(2);
+    expect(inputs[1]).toContain("auto-summary-1");
+    expect(inputs[1]).not.toContain("phase1-0");
+
+    // Grow active window past threshold again for 3rd auto-compaction
+    for (let i = 20; i < 28; i += 1) {
+      await manager.appendMessage(
+        i % 2 === 0
+          ? makeUser(`phase3-${i} ${"x".repeat(480)}`, i)
+          : makeAssistant(`phase3-ans-${i} ${"y".repeat(480)}`, i),
+      );
+    }
+    await manager.appendMessage(makeUser("keep-tail-u3", 28));
+    await manager.appendMessage(makeAssistant("keep-tail-a3", 29));
+
+    const r3 = await compact(manager, smallModel, streamFn, {
+      keepRecentTokens: 40,
+      reserveTokens: 200,
+    });
+    expect("skipped" in r3).toBe(false);
+    expect(inputs).toHaveLength(3);
+    expect(inputs[2]).toContain("auto-summary-2");
+    expect(inputs[2]).not.toContain("phase1-0");
+    expect(inputs[2]).not.toContain("phase2-10");
+  });
+
+  it("counts previous summary tokens toward tokensBefore in auto-compaction", async () => {
+    const smallModel: Model = {
+      provider: "openai",
+      id: "fake",
+      baseUrl: "http://localhost",
+      contextWindow: 1000,
+      maxOutputTokens: 200,
+    };
+    const manager = SessionManager.inMemory(process.cwd());
+    const u0 = await manager.appendMessage(makeUser("old", 0));
+    await manager.appendMessage(makeAssistant("old-a", 1));
+    const u2 = await manager.appendMessage(makeUser("kept-u", 2));
+    await manager.appendMessage(makeAssistant("kept-a", 3));
+    // Large summary (~700 tokens) + active messages (~150 tokens) > 750 threshold
+    await manager.appendCompaction(`## Goal\n${"s".repeat(2800)}`, u2.id, 100);
+    await manager.appendMessage(makeUser(`recent-u ${"r".repeat(200)}`, 4));
+    await manager.appendMessage(makeAssistant(`recent-a ${"r".repeat(200)}`, 5));
+    expect(u0.id).toBeTruthy();
+
+    let called = false;
+    const streamFn: StreamFn = (): AssistantEventStream => {
+      called = true;
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(smallModel, [{ type: "text", text: "## Goal\ncompact" }], "stop"));
+      return stream;
+    };
+
+    const result = await compact(manager, smallModel, streamFn, {
+      keepRecentTokens: 40,
+      reserveTokens: 250,
+    });
+    expect("skipped" in result).toBe(false);
+    expect(called).toBe(true);
+  });
+
+  it("caps summarizer input against model.contextWindow minus output reserve", async () => {
+    const tightModel: Model = {
+      provider: "openai",
+      id: "fake",
+      baseUrl: "http://localhost",
+      contextWindow: 800,
+      maxOutputTokens: 200,
+    };
+    const manager = SessionManager.inMemory(process.cwd());
+    // Oversized history (~5000 tokens, mixing ASCII and CJK) before cut
+    await manager.appendMessage(makeUser(`goal ${"x".repeat(6000)}`, 0));
+    await manager.appendMessage(makeAssistant(`analysis ${"汉".repeat(2000)}`, 1));
+    await manager.appendMessage(makeUser(`more ${"y".repeat(6000)}`, 2));
+    await manager.appendMessage(makeAssistant("recent reply", 3));
+    await manager.appendMessage(makeUser("latest question", 4));
+    await manager.appendMessage(makeAssistant("latest answer", 5));
+
+    let seenContext: LlmContext | undefined;
+    let seenOpts: StreamOptions | undefined;
+    const streamFn: StreamFn = (_m, context, options): AssistantEventStream => {
+      seenContext = context;
+      seenOpts = options;
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(tightModel, [{ type: "text", text: "## Goal\ncapped" }], "stop"));
+      return stream;
+    };
+
+    const result = await compact(manager, tightModel, streamFn, {
+      keepRecentTokens: 20,
+      force: true,
+      instructions: "Preserve the build constraints",
+    });
+    expect("skipped" in result).toBe(false);
+    expect(seenContext).toBeDefined();
+    const totalTokens = estimateContextTokens(seenContext!) + (seenOpts?.maxTokens ?? 0);
+    expect(totalTokens).toBeLessThanOrEqual(tightModel.contextWindow);
+    const promptText = seenContext!.messages
+      .map((m) => (m.role === "user" ? m.content : ""))
+      .join("\n");
+    expect(promptText).toContain("Preserve the build constraints");
+  });
+
+  it("prepareRequest does not emit bogus compaction done or replace projection when compaction skips", async () => {
+    const home = await makeTempDir();
+    const cwd = await makeTempDir();
+    const tinyModel: Model = {
+      provider: "openai",
+      id: "fake",
+      baseUrl: "http://localhost",
+      contextWindow: 400,
+      maxOutputTokens: 100,
+    };
+    const manager = await SessionManager.create(cwd, { home });
+    const compactionEvents: CompactionProgress[] = [];
+    let llmCalls = 0;
+    let seenUserMessage = "";
+    const streamFn: StreamFn = (_m, context): AssistantEventStream => {
+      llmCalls += 1;
+      const last = context.messages[context.messages.length - 1];
+      if (last?.role === "user") seenUserMessage = last.content;
+      const stream = new AssistantEventStream();
+      stream.end(assistantMessage(tinyModel, [{ type: "text", text: "ok" }], "stop"));
+      return stream;
+    };
+
+    const config = createDefaultConfig();
+    config.compaction.reserveTokens = 100;
+    config.compaction.keepRecentTokens = 200;
+
+    const session = await AgentSession.create({
+      cwd,
+      home,
+      config,
+      auth: { keys: {} },
+      model: tinyModel,
+      sessionManager: manager,
+      permissions: new PermissionPolicy({
+        cwd,
+        readOnlyRoots: [],
+        allowWrite: [],
+        yolo: true,
+        interactive: false,
+      }),
+      resources: new ResourceLoader(cwd, home),
+      streamFn,
+      onCompaction: (event) => compactionEvents.push(event),
+    });
+
+    // Single huge user prompt pushes estimated context above window,
+    // triggering shouldCompact(), but there are zero prior exchanges to compact.
+    await session.prompt(`single-huge-prompt ${"z".repeat(2000)}`);
+    expect(compactionEvents).toEqual([]);
+    expect(llmCalls).toBe(1);
+    expect(seenUserMessage).toContain("single-huge-prompt");
+    await session.dispose();
   });
 });

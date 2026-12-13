@@ -139,4 +139,62 @@ describe("forking at a chosen message", () => {
     expect(manager.getBranch()).toHaveLength(3);
     expect(manager.filePath).not.toBe(forked.filePath);
   });
+
+  it("repairs unanswered toolCalls and drops orphaned toolResults in forked projections", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    const manager = await SessionManager.create(cwd, { home });
+    await manager.appendMessage(user("first"));
+    await manager.appendMessage({
+      role: "assistant",
+      content: [
+        { type: "toolCall", id: "call_crash", name: "bash", arguments: { command: "ls" } },
+      ],
+      provider: "openai",
+      model: "fake",
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2 },
+      stopReason: "toolUse",
+      timestamp: 2,
+    });
+    const second = await manager.appendMessage(user("second after crash"));
+    await manager.appendMessage({
+      role: "toolResult",
+      toolCallId: "orphan_late",
+      toolName: "bash",
+      content: [{ type: "text", text: "late orphan" }],
+      isError: false,
+      timestamp: 4,
+    });
+
+    // Fork at the leaf ("Now")
+    const fullFork = await manager.fork();
+    const fullProjected = buildProjection(fullFork).messages;
+    expect(fullProjected.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "user",
+    ]);
+    expect(fullProjected[2]).toMatchObject({
+      role: "toolResult",
+      toolCallId: "call_crash",
+      toolName: "bash",
+      isError: true,
+    });
+
+    // Fork at the second user message
+    const pointFork = await manager.fork(second.id);
+    const pointProjected = buildProjection(pointFork).messages;
+    expect(pointProjected.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "toolResult",
+      "user",
+    ]);
+    expect(pointProjected[2]).toMatchObject({
+      role: "toolResult",
+      toolCallId: "call_crash",
+      isError: true,
+    });
+  });
 });
