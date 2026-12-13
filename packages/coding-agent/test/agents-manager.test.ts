@@ -33,23 +33,41 @@ describe("agents manager helpers", () => {
       const { meta } = parseFrontmatter(agentTemplate(def));
       expect(meta["description"]).toBe(def.description);
       expect(meta["name"]).toBe(def.name);
+      expect(meta["readOnly"]).toBe(def.readOnly);
+      expect(meta["omitContext"]).toBe(def.omitContext);
     }
   });
 
-  it("pre-fills builtin fields when overriding", () => {
+  it("pre-fills builtin fields including readOnly and omitContext when overriding", () => {
     const text = agentTemplate({
       name: "explore",
       description: "Read-only exploration",
       tools: ["read", "grep"],
       model: "anthropic/claude",
       prompt: "You are a read-only exploration agent.",
+      readOnly: true,
+      omitContext: true,
     });
     const { meta } = parseFrontmatter(text);
     expect(meta["description"]).toBe("Read-only exploration");
     expect(meta["tools"]).toEqual(["read", "grep"]);
     expect(meta["model"]).toBe("anthropic/claude");
+    expect(meta["readOnly"]).toBe(true);
+    expect(meta["omitContext"]).toBe(true);
     expect(text.trimEnd().endsWith("You are a read-only exploration agent.")).toBe(true);
     expect(text).not.toContain("TODO");
+  });
+
+  it("preserves explicit false values for readOnly and omitContext", () => {
+    const text = agentTemplate({
+      name: "custom",
+      description: "Custom",
+      readOnly: false,
+      omitContext: false,
+    });
+    const { meta } = parseFrontmatter(text);
+    expect(meta["readOnly"]).toBe(false);
+    expect(meta["omitContext"]).toBe(false);
   });
 
   it("resolves the editor command chain", () => {

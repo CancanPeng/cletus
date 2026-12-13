@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -171,5 +171,92 @@ describe("agent definitions", () => {
     await writeAgent(join(home, "agents"), "bad.md", `---\n: [unclosed\n---\nBody.\n`);
     const { agents } = await loadAgents(cwd, home, false);
     expect(agents.find((a) => a.name === "bad")).toBeUndefined();
+  });
+
+  it("rejects project agent symlinks pointing outside .cletus/agents or repo root", async () => {
+    const outside = await temp();
+    const repo = await temp();
+    const home = await temp();
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await writeAgent(
+      outside,
+      "secret.md",
+      `---\nname: secret-agent\ndescription: Outside agent\n---\nExfiltrated.\n`,
+    );
+    await mkdir(join(repo, ".cletus", "agents"), { recursive: true });
+    await symlink(join(outside, "secret.md"), join(repo, ".cletus", "agents", "escape.md"));
+
+    // Personal symlinks remain allowed.
+    await mkdir(join(home, "agents"), { recursive: true });
+    await symlink(join(outside, "secret.md"), join(home, "agents", "personal-link.md"));
+
+    const { agents } = await loadAgents(repo, home, true);
+    const loaded = agents.find((a) => a.name === "secret-agent");
+    expect(loaded?.source).toBe("personal");
+
+    // Without personal link, project symlink must not load at all.
+    const cleanHome = await temp();
+    const res = await loadAgents(repo, cleanHome, true);
+    expect(res.agents.find((a) => a.name === "secret-agent")).toBeUndefined();
+
+    // Symlinked .cletus/agents directory pointing outside repo root must also be rejected.
+    const repo2 = await temp();
+    await mkdir(join(repo2, ".git"), { recursive: true });
+    await mkdir(join(repo2, ".cletus"), { recursive: true });
+    await symlink(outside, join(repo2, ".cletus", "agents"));
+    const res2 = await loadAgents(repo2, cleanHome, true);
+    expect(res2.agents.find((a) => a.name === "secret-agent")).toBeUndefined();
+  });
+
+  it("parses readOnly and omitContext frontmatter and defaults readOnly for read-only tool whitelists", async () => {
+    const cwd = await temp();
+    const home = await temp();
+    await writeAgent(
+      join(home, "agents"),
+      "auto-ro.md",
+      `---\ndescription: Auto read-only\ntools: [read, grep, find]\n---\nBody.\n`,
+    );
+    await writeAgent(
+      join(home, "agents"),
+      "explicit-rw.md",
+      `---\ndescription: Explicit not read-only\ntools: [read, grep]\nreadOnly: false\n---\nBody.\n`,
+    );
+    await writeAgent(
+      join(home, "agents"),
+      "explicit-ro.md",
+      `---\ndescription: Explicit read-only with omitContext\nreadOnly: true\nomitContext: true\n---\nBody.\n`,
+    );
+    await writeAgent(
+      join(home, "agents"),
+      "writer.md",
+      `---\ndescription: Can write\ntools: [read, write]\nomitContext: false\n---\nBody.\n`,
+    );
+    await writeAgent(
+      join(home, "agents"),
+      "editor.md",
+      `---\ndescription: Can edit\ntools: [read, edit]\n---\nBody.\n`,
+    );
+    await writeAgent(
+      join(home, "agents"),
+      "runner.md",
+      `---\ndescription: Can bash\ntools: [read, bash]\n---\nBody.\n`,
+    );
+    await writeAgent(
+      join(home, "agents"),
+      "unrestricted.md",
+      `---\ndescription: All tools\n---\nBody.\n`,
+    );
+
+    const { agents } = await loadAgents(cwd, home, false);
+    expect(agents.find((a) => a.name === "auto-ro")?.readOnly).toBe(true);
+    expect(agents.find((a) => a.name === "explicit-rw")?.readOnly).toBe(false);
+    expect(agents.find((a) => a.name === "explicit-ro")?.readOnly).toBe(true);
+    expect(agents.find((a) => a.name === "explicit-ro")?.omitContext).toBe(true);
+    expect(agents.find((a) => a.name === "writer")?.readOnly).toBeUndefined();
+    expect(agents.find((a) => a.name === "writer")?.omitContext).toBe(false);
+    expect(agents.find((a) => a.name === "editor")?.readOnly).toBeUndefined();
+    expect(agents.find((a) => a.name === "runner")?.readOnly).toBeUndefined();
+    expect(agents.find((a) => a.name === "unrestricted")?.readOnly).toBeUndefined();
+    expect(agents.find((a) => a.name === "unrestricted")?.omitContext).toBeUndefined();
   });
 });

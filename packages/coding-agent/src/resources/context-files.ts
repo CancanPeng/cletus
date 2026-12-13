@@ -1,9 +1,13 @@
-import { access, readFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { access, readFile, realpath } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 export type ContextFile = { path: string; content: string };
 const MAX_BYTES = 32768;
+
+export function isPathInside(parent: string, child: string): boolean {
+  return child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
+}
 
 async function exists(path: string): Promise<boolean> {
   try {
@@ -24,9 +28,15 @@ export async function findRepoRoot(cwd: string): Promise<string> {
   }
 }
 
-async function readContext(path: string): Promise<ContextFile | undefined> {
+async function readContext(path: string, allowedRoot?: string): Promise<ContextFile | undefined> {
   try {
-    let content = await readFile(path, "utf8");
+    let target = path;
+    if (allowedRoot !== undefined) {
+      const real = await realpath(path);
+      if (!isPathInside(allowedRoot, real)) return undefined;
+      target = real;
+    }
+    let content = await readFile(target, "utf8");
     if (Buffer.byteLength(content) > MAX_BYTES) {
       // Truncate by bytes, not UTF-16 units; the decoder drops any partial
       // multibyte character at the cut.
@@ -50,6 +60,12 @@ export async function loadContextFiles(
   if (global) files.push(global);
 
   const root = await findRepoRoot(cwd);
+  let realRoot: string;
+  try {
+    realRoot = await realpath(root);
+  } catch {
+    return files;
+  }
   const chain: string[] = [];
   let current = resolve(cwd);
   for (;;) {
@@ -62,17 +78,17 @@ export async function loadContextFiles(
   chain.reverse();
 
   for (const dir of chain) {
-    const override = await readContext(join(dir, "AGENTS.override.md"));
+    const override = await readContext(join(dir, "AGENTS.override.md"), realRoot);
     if (override) {
       files.push(override);
       continue;
     }
-    const agents = await readContext(join(dir, "AGENTS.md"));
+    const agents = await readContext(join(dir, "AGENTS.md"), realRoot);
     if (agents) {
       files.push(agents);
       continue;
     }
-    const claude = await readContext(join(dir, "CLAUDE.md"));
+    const claude = await readContext(join(dir, "CLAUDE.md"), realRoot);
     if (claude) files.push(claude);
   }
   return files;

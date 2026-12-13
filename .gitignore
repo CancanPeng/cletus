@@ -8,3 +8,6 @@ coverage/
 *.tsbuildinfo
 .superpowers/
 .tmp/
+scratch/
+*.pdf
+*.pptx

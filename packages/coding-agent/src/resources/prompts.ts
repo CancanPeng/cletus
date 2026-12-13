@@ -1,6 +1,7 @@
-import { glob, readFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { glob, readFile, realpath } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { findRepoRoot, isPathInside } from "./context-files.js";
 
 export type PromptTemplate = {
   name: string;
@@ -29,11 +30,24 @@ export async function loadPrompts(
   home: string,
   trustProject = false,
 ): Promise<PromptTemplate[]> {
-  const dirs = [join(home, "prompts")];
-  if (trustProject) dirs.push(join(cwd, ".cletus", "prompts"));
+  const dirs: Array<{ dir: string; project: boolean }> = [
+    { dir: join(home, "prompts"), project: false },
+  ];
+  let realRoot: string | undefined;
+  if (trustProject) {
+    const resolvedCwd = resolve(cwd);
+    const root = await findRepoRoot(resolvedCwd);
+    realRoot = await realpath(root).catch(() => undefined);
+    dirs.push({ dir: join(resolvedCwd, ".cletus", "prompts"), project: true });
+  }
   const prompts: PromptTemplate[] = [];
   const names = new Set<string>();
-  for (const dir of dirs) {
+  for (const { dir, project } of dirs) {
+    let realDir: string | undefined;
+    if (project) {
+      realDir = await realpath(dir).catch(() => undefined);
+      if (!realDir || !realRoot || !isPathInside(realRoot, realDir)) continue;
+    }
     let files: string[] = [];
     try {
       for await (const file of glob("*.md", { cwd: dir })) files.push(join(dir, file));
@@ -41,7 +55,21 @@ export async function loadPrompts(
       continue;
     }
     for (const path of files.sort()) {
-      const text = await readFile(path, "utf8").catch(() => "");
+      let target = path;
+      if (project) {
+        const real = await realpath(path).catch(() => undefined);
+        if (
+          !real ||
+          !realDir ||
+          !realRoot ||
+          !isPathInside(realDir, real) ||
+          !isPathInside(realRoot, real)
+        ) {
+          continue;
+        }
+        target = real;
+      }
+      const text = await readFile(target, "utf8").catch(() => "");
       if (!text) continue;
       const { meta, body } = parseFrontmatter(text);
       const name = basename(path, ".md");

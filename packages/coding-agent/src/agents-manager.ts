@@ -16,6 +16,8 @@ export function agentTemplate(def: {
   tools?: string[];
   model?: string;
   prompt?: string;
+  readOnly?: boolean;
+  omitContext?: boolean;
 }): string {
   // YAML-serialize the meta: descriptions contain ": " (TODO placeholder,
   // builtin explore), which is invalid as a plain scalar and would make the
@@ -26,6 +28,8 @@ export function agentTemplate(def: {
   };
   if (def.tools) meta["tools"] = def.tools;
   if (def.model) meta["model"] = def.model;
+  if (def.readOnly !== undefined) meta["readOnly"] = def.readOnly;
+  if (def.omitContext !== undefined) meta["omitContext"] = def.omitContext;
   const header = stringifyYaml(meta).trimEnd();
   const body = def.prompt ?? `You are the ${def.name} agent. TODO: define this role.`;
   return `---\n${header}\n---\n${body}\n`;

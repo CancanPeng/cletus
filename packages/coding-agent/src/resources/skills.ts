@@ -1,10 +1,10 @@
 import { chmod, readFile, readdir, realpath, rename, stat, writeFile } from "node:fs/promises";
 import type { Dirent } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type { SkillVisibility } from "../config.js";
-import { findRepoRoot } from "./context-files.js";
+import { findRepoRoot, isPathInside } from "./context-files.js";
 
 export type SkillState = SkillVisibility | "model-only";
 export type SkillSource = "personal" | "project" | "ancestor";
@@ -38,7 +38,7 @@ export function parseFrontmatter(text: string): { meta: Record<string, unknown>;
 
 const MAX_SKILL_DEPTH = 8;
 
-async function skillsIn(dir: string): Promise<string[]> {
+async function skillsIn(dir: string, containmentRoot?: string): Promise<string[]> {
   const found: string[] = [];
   const seen = new Set<string>();
 
@@ -50,6 +50,7 @@ async function skillsIn(dir: string): Promise<string[]> {
     } catch {
       return;
     }
+    if (containmentRoot && !isPathInside(containmentRoot, real)) return;
     if (seen.has(real)) return;
     seen.add(real);
 
@@ -97,7 +98,9 @@ export async function loadSkills(
   overrides: Record<string, SkillVisibility> = {},
   trustProject = false,
 ): Promise<{ skills: Skill[]; roots: string[] }> {
-  const root = await findRepoRoot(cwd);
+  const resolvedCwd = resolve(cwd);
+  const root = await findRepoRoot(resolvedCwd);
+  const realRoot = trustProject ? await realpath(root).catch(() => undefined) : undefined;
   const userHome = homedir();
   const dirs: Array<{ dir: string; source: SkillSource }> = [
     { dir: join(home, "skills"), source: "personal" },
@@ -109,11 +112,11 @@ export async function loadSkills(
   // they require the same trust decision as extensions and MCP servers.
   if (trustProject) {
     dirs.push(
-      { dir: join(cwd, ".cletus", "skills"), source: "project" },
-      { dir: join(cwd, ".agents", "skills"), source: "project" },
-      { dir: join(cwd, ".claude", "skills"), source: "project" },
+      { dir: join(resolvedCwd, ".cletus", "skills"), source: "project" },
+      { dir: join(resolvedCwd, ".agents", "skills"), source: "project" },
+      { dir: join(resolvedCwd, ".claude", "skills"), source: "project" },
     );
-    let current = cwd;
+    let current = resolvedCwd;
     for (;;) {
       dirs.push({ dir: join(current, ".cletus", "skills"), source: "ancestor" });
       dirs.push({ dir: join(current, ".agents", "skills"), source: "ancestor" });
@@ -138,13 +141,23 @@ export async function loadSkills(
     } catch {
       continue;
     }
+    if (source !== "personal") {
+      if (!realRoot || !isPathInside(realRoot, realDir)) continue;
+    }
     if (seenDirs.has(realDir)) continue;
     seenDirs.add(realDir);
-    for (const file of await skillsIn(dir)) {
+    const containmentRoot = source === "personal" ? undefined : realDir;
+    for (const file of await skillsIn(dir, containmentRoot)) {
       let real = file;
       try {
         real = await realpath(file);
       } catch {
+        continue;
+      }
+      if (
+        containmentRoot &&
+        (!isPathInside(containmentRoot, real) || !realRoot || !isPathInside(realRoot, real))
+      ) {
         continue;
       }
       if (seenPaths.has(real)) continue;
@@ -167,7 +180,9 @@ export async function loadSkills(
       if (!name || !description) continue;
       if (names.has(name)) continue;
       names.add(name);
-      roots.add(dirname(real));
+      if (basename(real) === "SKILL.md") {
+        roots.add(dirname(real));
+      }
 
       const override = overrides[name];
       const frontmatterDisable = meta["disable-model-invocation"] === true;

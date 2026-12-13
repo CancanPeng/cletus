@@ -1,5 +1,6 @@
 import { readFile, readdir, realpath } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
+import { findRepoRoot, isPathInside } from "./context-files.js";
 import { parseFrontmatter } from "./skills.js";
 
 export type AgentDefinition = {
@@ -73,10 +74,21 @@ export async function loadAgents(
   const dirs: Array<{ dir: string; source: "personal" | "project" }> = [
     { dir: join(home, "agents"), source: "personal" },
   ];
-  if (trustProject) dirs.push({ dir: join(cwd, ".cletus", "agents"), source: "project" });
+  let realRoot: string | undefined;
+  if (trustProject) {
+    const resolvedCwd = resolve(cwd);
+    const root = await findRepoRoot(resolvedCwd);
+    realRoot = await realpath(root).catch(() => undefined);
+    dirs.push({ dir: join(resolvedCwd, ".cletus", "agents"), source: "project" });
+  }
 
   const seenFiles = new Set<string>();
   for (const { dir, source } of dirs) {
+    let realDir: string | undefined;
+    if (source === "project") {
+      realDir = await realpath(dir).catch(() => undefined);
+      if (!realDir || !realRoot || !isPathInside(realRoot, realDir)) continue;
+    }
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -91,6 +103,13 @@ export async function loadAgents(
       let text: string;
       try {
         real = await realpath(path);
+        if (
+          source === "project" &&
+          (!realDir || !realRoot || !isPathInside(realDir, real) || !isPathInside(realRoot, real))
+        ) {
+          warnings.push(`Agent definition skipped (symlink escapes project): ${path}`);
+          continue;
+        }
         if (seenFiles.has(real)) continue;
         seenFiles.add(real);
         text = await readFile(real, "utf8");
@@ -133,6 +152,17 @@ export async function loadAgents(
       }
       if (typeof meta["model"] === "string" && meta["model"].trim()) {
         def.model = meta["model"].trim();
+      }
+      if (typeof meta["readOnly"] === "boolean") {
+        def.readOnly = meta["readOnly"];
+      } else if (
+        def.tools !== undefined &&
+        !def.tools.some((tool) => tool === "write" || tool === "edit" || tool === "bash")
+      ) {
+        def.readOnly = true;
+      }
+      if (typeof meta["omitContext"] === "boolean") {
+        def.omitContext = meta["omitContext"];
       }
       byName.set(name, def);
     }

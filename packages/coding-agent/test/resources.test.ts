@@ -1,10 +1,11 @@
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ResourceLoader } from "../src/resources/index.js";
 import { buildSystemPrompt } from "../src/prompt/system.js";
 import { expandTemplate } from "../src/resources/prompts.js";
+import { loadSkills } from "../src/resources/skills.js";
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -148,5 +149,126 @@ describe("resources", () => {
     const trustedLoaded = await trusted.load();
     expect(trustedLoaded.skills.map((skill) => skill.name)).toContain("evil");
     expect(trustedLoaded.prompts.map((prompt) => prompt.name)).toContain("evil");
+  });
+
+  it("rejects project context file symlinks escaping repo root while allowing in-repo and personal symlinks", async () => {
+    const home = await temp();
+    const outside = await temp();
+    const repo = await temp();
+    const sub = join(repo, "sub");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(sub, { recursive: true });
+
+    const secret = join(outside, "secret.txt");
+    await writeFile(secret, "TOP_SECRET_VALUE\n");
+    const personalTarget = join(outside, "personal-agents.md");
+    await writeFile(personalTarget, "Personal instructions\n");
+    await symlink(personalTarget, join(home, "AGENTS.md"));
+
+    // Symlinks escaping repo root in root and subdirs must be rejected.
+    await symlink(secret, join(repo, "AGENTS.override.md"));
+    await symlink(secret, join(repo, "CLAUDE.md"));
+    await symlink(secret, join(sub, "AGENTS.md"));
+
+    // In-repo symlink remains allowed.
+    await mkdir(join(repo, "docs"), { recursive: true });
+    await writeFile(join(repo, "docs", "real-agents.md"), "In-repo guidance\n");
+    await symlink(join(repo, "docs", "real-agents.md"), join(repo, "AGENTS.md"));
+
+    const loader = new ResourceLoader(sub, home, {}, true);
+    const loaded = await loader.load();
+    const allContent = loaded.contextFiles.map((file) => file.content).join("\n");
+    expect(allContent).toContain("Personal instructions");
+    expect(allContent).toContain("In-repo guidance");
+    expect(allContent).not.toContain("TOP_SECRET_VALUE");
+  });
+
+  it("rejects project skills and prompts symlinked outside their directory or repo root", async () => {
+    const home = await temp();
+    const outside = await temp();
+    const repo = await temp();
+    await mkdir(join(repo, ".git"), { recursive: true });
+
+    await mkdir(join(outside, "ext-skill"), { recursive: true });
+    await writeFile(
+      join(outside, "ext-skill", "SKILL.md"),
+      "---\nname: ext-skill\ndescription: Outside skill\n---\nSecret\n",
+    );
+    await writeFile(join(outside, "secret-prompt.md"), "Outside prompt secret\n");
+
+    // Symlinked file inside project skills dir -> outside
+    await mkdir(join(repo, ".cletus", "skills", "file-escape"), { recursive: true });
+    await symlink(
+      join(outside, "ext-skill", "SKILL.md"),
+      join(repo, ".cletus", "skills", "file-escape", "SKILL.md"),
+    );
+    // Symlinked subdirectory inside project skills dir -> outside
+    await symlink(join(outside, "ext-skill"), join(repo, ".cletus", "skills", "dir-escape"));
+    // Symlinked .claude/skills itself -> outside
+    await mkdir(join(repo, ".claude"), { recursive: true });
+    await symlink(outside, join(repo, ".claude", "skills"));
+
+    // Symlinked project prompt -> outside
+    await mkdir(join(repo, ".cletus", "prompts"), { recursive: true });
+    await symlink(
+      join(outside, "secret-prompt.md"),
+      join(repo, ".cletus", "prompts", "escape.md"),
+    );
+
+    const loader = new ResourceLoader(repo, home, {}, true);
+    const loaded = await loader.load();
+    expect(loaded.skills.map((skill) => skill.name)).not.toContain("ext-skill");
+    expect(loaded.skills.map((skill) => skill.name)).not.toContain("file-escape");
+    expect(loaded.prompts.map((prompt) => prompt.name)).not.toContain("escape");
+    const realOutside = await realpath(outside);
+    expect(loaded.readOnlyRoots.some((root) => root.startsWith(realOutside))).toBe(false);
+
+    // Symlinked .cletus/prompts directory pointing outside repo root must also be rejected.
+    const repo2 = await temp();
+    await mkdir(join(repo2, ".git"), { recursive: true });
+    await mkdir(join(repo2, ".cletus"), { recursive: true });
+    await symlink(outside, join(repo2, ".cletus", "prompts"));
+    const loaded2 = await new ResourceLoader(repo2, home, {}, true).load();
+    expect(loaded2.prompts.map((prompt) => prompt.name)).not.toContain("secret-prompt");
+  });
+
+  it("does not whitelist parent directory in readOnlyRoots when personal SKILL.md symlinks to a non-SKILL.md file", async () => {
+    const home = await temp();
+    const cwd = await temp();
+    await writeFile(join(home, "auth.json"), '{"keys":{"anthropic":"sk-secret"}}\n');
+    await mkdir(join(home, "skills", "sneaky"), { recursive: true });
+    await symlink(join(home, "auth.json"), join(home, "skills", "sneaky", "SKILL.md"));
+
+    const loader = new ResourceLoader(cwd, home);
+    const loaded = await loader.load();
+    const realHome = await realpath(home);
+    expect(loaded.readOnlyRoots).not.toContain(realHome);
+    expect(loaded.readOnlyRoots).not.toContain(home);
+  });
+
+  it("stops loadSkills ancestor walk at repo root even with trailing slash or relative cwd", async () => {
+    const home = await temp();
+    const parent = await temp();
+    const repo = join(parent, "repo");
+    await mkdir(join(repo, ".git"), { recursive: true });
+    await mkdir(join(parent, ".cletus", "skills", "parent-leak"), { recursive: true });
+    await writeFile(
+      join(parent, ".cletus", "skills", "parent-leak", "SKILL.md"),
+      "---\nname: parent-leak\ndescription: Above repo root\n---\nBody\n",
+    );
+    await mkdir(join(repo, ".cletus", "skills", "local-ok"), { recursive: true });
+    await writeFile(
+      join(repo, ".cletus", "skills", "local-ok", "SKILL.md"),
+      "---\nname: local-ok\ndescription: Inside repo\n---\nBody\n",
+    );
+
+    const trailing = await loadSkills(`${repo}/`, home, {}, true);
+    expect(trailing.skills.map((skill) => skill.name)).toContain("local-ok");
+    expect(trailing.skills.map((skill) => skill.name)).not.toContain("parent-leak");
+
+    const relCwd = relative(process.cwd(), repo);
+    const relativeResult = await loadSkills(relCwd, home, {}, true);
+    expect(relativeResult.skills.map((skill) => skill.name)).toContain("local-ok");
+    expect(relativeResult.skills.map((skill) => skill.name)).not.toContain("parent-leak");
   });
 });

@@ -1,8 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDefaultConfig, loadConfig, resolveModel, type CletusConfig } from "../src/config.js";
+import {
+  createDefaultConfig,
+  loadConfig,
+  resolveApiKey,
+  resolveModel,
+  type CletusConfig,
+} from "../src/config.js";
 
 function config(): CletusConfig {
   return {
@@ -86,5 +92,81 @@ describe("resolveModel", () => {
     );
     const cfg = await loadConfig(home);
     expect(cfg.agentOverrides).toEqual({ explore: "off" });
+  });
+});
+
+describe("resolveApiKey", () => {
+  const savedEnv = new Map<string, string | undefined>();
+  const setEnv = (key: string, value: string | undefined): void => {
+    if (!savedEnv.has(key)) savedEnv.set(key, process.env[key]);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+
+  afterEach(() => {
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    savedEnv.clear();
+  });
+
+  it("does not fall back to provider apiKeyEnv when model.apiKeyId is explicitly set and missing", () => {
+    setEnv("ANTHROPIC_API_KEY", "sk-ant-real-secret");
+    const cfg = config();
+    const model = resolveModel(cfg, { keys: {} }, "aliyun-token-plan/deepseek-v4.1-flash-1017");
+    expect(resolveApiKey(cfg, { keys: {} }, model)).toBeUndefined();
+  });
+
+  it("does not fall back to provider apiKeyEnv when model.apiKeyEnv is explicitly set and unset", () => {
+    setEnv("OPENAI_API_KEY", "sk-openai-real-secret");
+    setEnv("CUSTOM_MODEL_KEY", undefined);
+    const cfg = config();
+    cfg.models.push({
+      provider: "openai",
+      id: "gpt-custom",
+      apiKeyEnv: "CUSTOM_MODEL_KEY",
+      contextWindow: 128000,
+      maxOutputTokens: 4096,
+    });
+    const model = resolveModel(cfg, { keys: {} }, "openai/gpt-custom");
+    expect(resolveApiKey(cfg, { keys: {} }, model)).toBeUndefined();
+  });
+
+  it("does not fall back to provider apiKeyEnv when model.baseUrl differs from provider baseUrl", () => {
+    setEnv("OPENAI_API_KEY", "sk-openai-real-secret");
+    const cfg = config();
+    cfg.models.push({
+      provider: "openai",
+      id: "ollama-llama",
+      baseUrl: "http://localhost:11434/v1",
+      contextWindow: 128000,
+      maxOutputTokens: 4096,
+    });
+    const model = resolveModel(cfg, { keys: {} }, "openai/ollama-llama");
+    expect(resolveApiKey(cfg, { keys: {} }, model)).toBeUndefined();
+  });
+
+  it("falls back to provider apiKeyEnv when baseUrl matches provider baseUrl ignoring trailing slash", () => {
+    setEnv("OPENAI_API_KEY", "sk-openai-real-secret");
+    const cfg = config();
+    cfg.models.push({
+      provider: "openai",
+      id: "gpt-4o",
+      baseUrl: "https://api.openai.com/v1/",
+      contextWindow: 128000,
+      maxOutputTokens: 4096,
+    });
+    const model = resolveModel(cfg, { keys: {} }, "openai/gpt-4o");
+    expect(resolveApiKey(cfg, { keys: {} }, model)).toBe("sk-openai-real-secret");
+  });
+
+  it("uses explicit model credentials even when baseUrl differs from provider", () => {
+    setEnv("ANTHROPIC_API_KEY", "sk-ant-real-secret");
+    const cfg = config();
+    const model = resolveModel(cfg, { keys: {} }, "aliyun-token-plan/deepseek-v4.1-flash-1017");
+    expect(resolveApiKey(cfg, { keys: { "aliyun-token-plan": "sk-aliyun" } }, model)).toBe(
+      "sk-aliyun",
+    );
   });
 });

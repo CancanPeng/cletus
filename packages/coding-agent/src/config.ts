@@ -193,6 +193,10 @@ export async function loadAuth(path = authPath()): Promise<AuthStore> {
   return { keys: parsed.keys ?? {} };
 }
 
+function normalizeBaseUrl(url: string): string {
+  return url.replace(/\/+$/, "");
+}
+
 export function resolveApiKey(
   config: CletusConfig,
   auth: AuthStore,
@@ -202,11 +206,22 @@ export function resolveApiKey(
     const value = process.env[model.apiKeyEnv];
     if (value) return value;
   }
-  if (model.apiKeyId) {
+  if (model.apiKeyId && Object.hasOwn(auth.keys, model.apiKeyId)) {
     const value = auth.keys[model.apiKeyId];
     if (value) return value;
   }
-  const providerEnv = config.providers[model.provider]?.apiKeyEnv;
+  if (model.apiKeyEnv !== undefined || model.apiKeyId !== undefined) {
+    return undefined;
+  }
+  const provider = config.providers[model.provider];
+  if (
+    model.baseUrl &&
+    (!provider?.baseUrl ||
+      normalizeBaseUrl(model.baseUrl) !== normalizeBaseUrl(provider.baseUrl))
+  ) {
+    return undefined;
+  }
+  const providerEnv = provider?.apiKeyEnv;
   if (providerEnv) {
     const value = process.env[providerEnv];
     if (value) return value;
