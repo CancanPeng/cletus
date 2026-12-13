@@ -46,47 +46,55 @@ const items: ManagedItem[] = [
 describe("agents manager", () => {
   it("Enter opens the item when onOpen is set", async () => {
     const { test, app } = await makeApp();
-    const opened: string[] = [];
-    const done = app.manageTabs("Agents", [
-      {
-        kind: "list",
-        id: "agents",
-        title: "Agents",
-        items: items.map((i) => ({ ...i })),
-        onCycle: () => undefined,
-        onOpen: (item) => {
-          opened.push(item.id);
+    try {
+      const opened: string[] = [];
+      const done = app.manageTabs("Agents", [
+        {
+          kind: "list",
+          id: "agents",
+          title: "Agents",
+          items: items.map((i) => ({ ...i })),
+          onCycle: () => undefined,
+          onOpen: (item) => {
+            opened.push(item.id);
+          },
         },
-      },
-    ]);
-    await test.flush();
-    await test.mockInput.typeText("reviewer");
-    await test.flush();
-    test.mockInput.pressEnter();
-    await test.flush();
-    await done;
-    expect(opened).toEqual(["reviewer"]);
-    expect(test.captureCharFrame()).not.toContain("[Agents]");
-    app.stop();
+      ]);
+      await test.flush();
+      await test.mockInput.typeText("reviewer");
+      await test.flush();
+      test.mockInput.pressEnter();
+      await test.flush();
+      await done;
+      expect(opened).toEqual(["reviewer"]);
+      expect(test.captureCharFrame()).not.toContain("[Agents]");
+    } finally {
+      app.stop();
+      await test.dispose();
+    }
   });
 
   it("Enter without onOpen still closes the popup", async () => {
     const { test, app } = await makeApp();
-    const done = app.manageTabs("Agents", [
-      {
-        kind: "list",
-        id: "agents",
-        title: "Agents",
-        items: items.map((i) => ({ ...i })),
-        onCycle: () => undefined,
-      },
-    ]);
-    await test.flush();
-    test.mockInput.pressEnter();
-    await test.flush();
-    await done;
-    expect(test.captureCharFrame()).not.toContain("[Agents]");
-    app.stop();
+    try {
+      const done = app.manageTabs("Agents", [
+        {
+          kind: "list",
+          id: "agents",
+          title: "Agents",
+          items: items.map((i) => ({ ...i })),
+          onCycle: () => undefined,
+        },
+      ]);
+      await test.flush();
+      test.mockInput.pressEnter();
+      await test.flush();
+      await done;
+      expect(test.captureCharFrame()).not.toContain("[Agents]");
+    } finally {
+      app.stop();
+      await test.dispose();
+    }
   });
 
   it("editFile suspends and resumes around the editor", async () => {
@@ -98,14 +106,18 @@ describe("agents manager", () => {
       await chmod(script, 0o755);
       const target = join(dir, "has space.md");
       const { test, app, transitions } = await makeApp();
-      await app.editFile(target, script);
-      expect((await readFile(marker, "utf8")).trim()).toBe(target);
-      expect(transitions).toEqual(["suspend", "resume"]);
-      // The TUI must still render after the editor handoff.
-      app.appendBlock({ id: "post-edit", kind: "notice", text: "still alive", level: "info" });
-      await test.flush();
-      expect(test.captureCharFrame()).toContain("still alive");
-      app.stop();
+      try {
+        await app.editFile(target, script);
+        expect((await readFile(marker, "utf8")).trim()).toBe(target);
+        expect(transitions).toEqual(["suspend", "resume"]);
+        // The TUI must still render after the editor handoff.
+        app.appendBlock({ id: "post-edit", kind: "notice", text: "still alive", level: "info" });
+        await test.flush();
+        expect(test.captureCharFrame()).toContain("still alive");
+      } finally {
+        app.stop();
+        await test.dispose();
+      }
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -113,43 +125,51 @@ describe("agents manager", () => {
 
   it("closeOnSubmit closes the popup before the submit action", async () => {
     const { test, app } = await makeApp();
-    const order: string[] = [];
-    const done = app.manageTabs("Agents", [
-      { kind: "list", id: "agents", title: "Agents", items: items.map((i) => ({ ...i })), onCycle: () => undefined },
-      {
-        kind: "prompt",
-        id: "new",
-        title: "New",
-        placeholder: "name",
-        closeOnSubmit: true,
-        onSubmit: () => {
-          order.push("submit");
+    try {
+      const order: string[] = [];
+      const done = app.manageTabs("Agents", [
+        { kind: "list", id: "agents", title: "Agents", items: items.map((i) => ({ ...i })), onCycle: () => undefined },
+        {
+          kind: "prompt",
+          id: "new",
+          title: "New",
+          placeholder: "name",
+          closeOnSubmit: true,
+          onSubmit: () => {
+            order.push("submit");
+          },
         },
-      },
-    ]);
-    await test.flush();
-    test.mockInput.pressTab();
-    await test.flush();
-    await test.mockInput.typeText("reviewer2");
-    await test.flush();
-    test.mockInput.pressEnter();
-    // closeManager resolves the manageTabs promise synchronously, so its
-    // continuation must run before onSubmit's continuation.
-    void done.then(() => order.push("closed"));
-    await done;
-    await test.flush();
-    expect(order).toEqual(["submit", "closed"]);
-    expect(test.captureCharFrame()).not.toContain("[New]");
-    app.stop();
+      ]);
+      await test.flush();
+      test.mockInput.pressTab();
+      await test.flush();
+      await test.mockInput.typeText("reviewer2");
+      await test.flush();
+      test.mockInput.pressEnter();
+      // closeManager resolves the manageTabs promise synchronously, so its
+      // continuation must run before onSubmit's continuation.
+      void done.then(() => order.push("closed"));
+      await done;
+      await test.flush();
+      expect(order).toEqual(["submit", "closed"]);
+      expect(test.captureCharFrame()).not.toContain("[New]");
+    } finally {
+      app.stop();
+      await test.dispose();
+    }
   });
 
   it("editFile resumes even when the editor fails", async () => {
     const { test, app, transitions } = await makeApp();
-    await app.editFile("/tmp/does-not-matter.md", "false");
-    expect(transitions).toEqual(["suspend", "resume"]);
-    app.appendBlock({ id: "post-fail", kind: "notice", text: "resumed after failure", level: "info" });
-    await test.flush();
-    expect(test.captureCharFrame()).toContain("resumed after failure");
-    app.stop();
+    try {
+      await app.editFile("/tmp/does-not-matter.md", "false");
+      expect(transitions).toEqual(["suspend", "resume"]);
+      app.appendBlock({ id: "post-fail", kind: "notice", text: "resumed after failure", level: "info" });
+      await test.flush();
+      expect(test.captureCharFrame()).toContain("resumed after failure");
+    } finally {
+      app.stop();
+      await test.dispose();
+    }
   });
 });
