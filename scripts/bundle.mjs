@@ -1,9 +1,10 @@
 import { build } from "esbuild";
-import { readFile, rm } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { chmod, readFile, rm } from "node:fs/promises";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const outdir = resolve(root, "packages/coding-agent/dist");
 const pkg = JSON.parse(
   await readFile(resolve(root, "packages/coding-agent/package.json"), "utf8"),
 );
@@ -16,33 +17,33 @@ const localPackages = {
       return { path: resolve(root, "packages", name, "src", "index.ts") };
     });
     build.onResolve({ filter: /^[^./]/ }, (args) => {
-      if (args.path.startsWith("node:")) return { path: args.path, external: true };
+      if (args.kind === "entry-point" || isAbsolute(args.path)) return null;
       return { path: args.path, external: true };
     });
   },
 };
 
-// tsc emits per-file JS that imports unpublished workspace packages; only the
-// esbuild bundles below are shippable, so drop the stale output first.
-await rm(resolve(root, "packages/coding-agent/dist"), { recursive: true, force: true });
+// Wipe previous bundle artifacts so stale hashed chunks cannot linger in dist/.
+await rm(outdir, { recursive: true, force: true });
 
-async function bundle(entry, outfile) {
-  await build({
-    entryPoints: [resolve(root, entry)],
-    outfile: resolve(root, outfile),
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    target: "node26",
-    sourcemap: true,
-    plugins: [localPackages],
-    define: { __CLETUS_VERSION__: JSON.stringify(pkg.version) },
-    logLevel: "warning",
-  });
-}
+// Bundle only the CLI entrypoint with ESM code-splitting so the dynamic
+// import("@cletus/tui") stays in a lazy chunk and non-TUI invocations
+// (--version, --help, -p, subcommands) never load @opentui/core.
+await build({
+  entryPoints: {
+    cli: resolve(root, "packages/coding-agent/src/cli.ts"),
+  },
+  outdir,
+  bundle: true,
+  splitting: true,
+  chunkNames: "chunks/[name]-[hash]",
+  platform: "node",
+  format: "esm",
+  target: "node26",
+  sourcemap: true,
+  plugins: [localPackages],
+  define: { __CLETUS_VERSION__: JSON.stringify(pkg.version) },
+  logLevel: "warning",
+});
 
-await bundle(
-  "packages/coding-agent/src/cli.ts",
-  "packages/coding-agent/dist/cli.js",
-);
-await bundle("packages/coding-agent/src/index.ts", "packages/coding-agent/dist/index.js");
+await chmod(resolve(outdir, "cli.js"), 0o755);

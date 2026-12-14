@@ -34,10 +34,8 @@
     "prepack": "pnpm --dir ../.. build"
   },
   "files": [
-    "dist/cli.js",
-    "dist/cli.js.map",
-    "dist/index.js",
-    "dist/index.js.map"
+    "dist/**/*.js",
+    "dist/**/*.js.map"
   ],
   "engines": {
     "node": ">=26.4.0"

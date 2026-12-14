@@ -1,12 +1,15 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const TIMEOUT_MS = 60_000;
 
 function waitForPort(proc) {
   return new Promise((resolvePort, reject) => {
     let buffer = "";
-    const timer = setTimeout(() => reject(new Error("fake server timeout")), 10000);
+    const timer = setTimeout(() => reject(new Error("fake server timeout")), 10_000);
     proc.stdout.on("data", (chunk) => {
       buffer += chunk.toString();
       const match = /PORT (\d+)/.exec(buffer);
@@ -15,6 +18,10 @@ function waitForPort(proc) {
         resolvePort(Number(match[1]));
       }
     });
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
     proc.on("exit", (code) => {
       clearTimeout(timer);
       reject(new Error(`fake server exited ${code}`));
@@ -22,66 +29,21 @@ function waitForPort(proc) {
   });
 }
 
-const root = resolve(import.meta.dirname, "..");
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const cli = join(root, "packages/coding-agent/dist/cli.js");
+try {
+  await access(cli);
+} catch {
+  process.stderr.write(`FAIL: missing ${cli}. Run 'pnpm build' first.\n`);
+  process.exit(1);
+}
+
 const temp = await mkdtemp(join(tmpdir(), "cletus-e2e-"));
 const home = join(temp, "home");
 const cwd = join(temp, "work");
-await mkdir(home, { recursive: true });
-await mkdir(cwd, { recursive: true });
 
-const server = spawn(process.execPath, [join(root, "scripts/fake-openai.mjs"), "--port", "0"], {
-  stdio: ["ignore", "pipe", "inherit"],
-});
-const port = await waitForPort(server);
-
-const config = {
-  defaultModel: "openai/fake",
-  providers: {
-    openai: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKeyEnv: "FAKE_KEY" },
-    anthropic: { baseUrl: "http://127.0.0.1:1", apiKeyEnv: "ANTHROPIC_API_KEY" },
-  },
-  models: [
-    {
-      provider: "openai",
-      id: "fake",
-      ref: "openai/fake",
-      baseUrl: `http://127.0.0.1:${port}/v1`,
-      apiKeyEnv: "FAKE_KEY",
-      contextWindow: 128000,
-      maxOutputTokens: 8192,
-    },
-  ],
-  compaction: { reserveTokens: 16384, keepRecentTokens: 20000 },
-  permissions: { allowWrite: [] },
-  tui: { showThinking: true, theme: "dark", keybindings: {} },
-};
-await writeFile(join(home, "config.json"), `${JSON.stringify(config, null, 2)}\n`);
-
-const child = spawn(
-  process.execPath,
-  [
-    join(root, "packages/coding-agent/dist/cli.js"),
-    "-p",
-    "Create hello.txt containing hi",
-    "--yolo",
-    "--model",
-    "openai/fake",
-    "--cwd",
-    cwd,
-  ],
-  {
-    env: { ...process.env, CLETUS_HOME: home, FAKE_KEY: "dummy" },
-    stdio: ["ignore", "pipe", "pipe"],
-  },
-);
-let stdout = "";
-let stderr = "";
-child.stdout.on("data", (chunk) => {
-  stdout += chunk.toString();
-});
-child.stderr.on("data", (chunk) => {
-  stderr += chunk.toString();
-});
+let server;
+let child;
 let failed = false;
 const check = (condition, message) => {
   if (!condition) {
@@ -91,14 +53,84 @@ const check = (condition, message) => {
 };
 
 try {
-  const watchdog = setTimeout(() => {
-    process.stderr.write("FAIL: e2e timed out after 60s\n");
-    child.kill("SIGKILL");
-  }, 60_000);
-  const code = await new Promise((resolveCode) => child.on("exit", resolveCode));
-  clearTimeout(watchdog);
+  await mkdir(home, { recursive: true });
+  await mkdir(cwd, { recursive: true });
 
-  check(code === 0, `exit code ${code}; stderr: ${stderr}`);
+  server = spawn(process.execPath, [join(root, "scripts/fake-openai.mjs"), "--port", "0"], {
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const port = await waitForPort(server);
+
+  const config = {
+    defaultModel: "openai/fake",
+    providers: {
+      openai: { baseUrl: `http://127.0.0.1:${port}/v1`, apiKeyEnv: "FAKE_KEY" },
+      anthropic: { baseUrl: "http://127.0.0.1:1", apiKeyEnv: "ANTHROPIC_API_KEY" },
+    },
+    models: [
+      {
+        provider: "openai",
+        id: "fake",
+        ref: "openai/fake",
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        apiKeyEnv: "FAKE_KEY",
+        contextWindow: 128000,
+        maxOutputTokens: 8192,
+      },
+    ],
+    compaction: { reserveTokens: 16384, keepRecentTokens: 20000 },
+    permissions: { allowWrite: [] },
+    tui: { showThinking: true, theme: "dark", keybindings: {} },
+  };
+  await writeFile(join(home, "config.json"), `${JSON.stringify(config, null, 2)}\n`);
+
+  child = spawn(
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--experimental-ffi",
+      cli,
+      "-p",
+      "Create hello.txt containing hi",
+      "--yolo",
+      "--model",
+      "openai/fake",
+      "--cwd",
+      cwd,
+    ],
+    {
+      env: { ...process.env, CLETUS_HOME: home, HOME: temp, FAKE_KEY: "dummy" },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk.toString();
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk.toString();
+  });
+
+  let timedOut = false;
+  const { code, signal } = await new Promise((resolveExit, rejectExit) => {
+    const watchdog = setTimeout(() => {
+      timedOut = true;
+      failed = true;
+      process.stderr.write(`FAIL: e2e timed out after ${TIMEOUT_MS / 1000}s\n`);
+      child.kill("SIGKILL");
+    }, TIMEOUT_MS);
+    child.on("error", (err) => {
+      clearTimeout(watchdog);
+      rejectExit(err);
+    });
+    child.on("exit", (exitCode, exitSignal) => {
+      clearTimeout(watchdog);
+      resolveExit({ code: exitCode, signal: exitSignal });
+    });
+  });
+
+  check(!timedOut && code === 0 && !signal, `exit code ${code} signal ${signal}; stderr: ${stderr}`);
   check(stdout.includes("Created hello.txt"), `stdout missing final text: ${stdout}`);
   const content = await readFile(join(cwd, "hello.txt"), "utf8").catch(() => "");
   check(content === "hi\n", `hello.txt content ${JSON.stringify(content)}`);
@@ -131,8 +163,8 @@ try {
   failed = true;
   process.stderr.write(`FAIL: ${error instanceof Error ? error.message : String(error)}\n`);
 } finally {
-  server.kill("SIGKILL");
-  child.kill("SIGKILL");
+  if (server && server.exitCode === null && server.signalCode === null) server.kill("SIGKILL");
+  if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
   await rm(temp, { recursive: true, force: true });
 }
 if (failed) process.exitCode = 1;

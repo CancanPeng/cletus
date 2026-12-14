@@ -10,7 +10,17 @@ npm i -g @cletusstar/cletus
 npx @cletusstar/cletus
 ```
 
-Requires Node >= 26.4 on macOS or Linux. The TUI uses OpenTUI, which needs the FFI flag; the installed `cletus` shebang adds it automatically. When running the build directly, use `node --experimental-ffi packages/coding-agent/dist/cli.js`.
+Requires Node >= 26.4 on macOS or Linux. The interactive TUI uses OpenTUI, which needs `--experimental-ffi` (non-TUI invocations such as `--version`, `--help`, `-p`, and subcommands lazy-load `@opentui/core`).
+
+The installed `cletus` binary uses a `#!/usr/bin/env -S node --disable-warning=ExperimentalWarning --experimental-ffi` shebang, which requires macOS or GNU coreutils >= 8.30. On systems where `env -S` is not supported (for example Alpine Linux / BusyBox or older coreutils), invoke it explicitly with Node:
+
+```bash
+node --disable-warning=ExperimentalWarning --experimental-ffi "$(which cletus)"
+```
+
+When running the workspace build directly, use `node --experimental-ffi packages/coding-agent/dist/cli.js`.
+
+`@cletusstar/cletus` is published as a CLI-only package (`packages/coding-agent/src/index.ts` is an internal monorepo barrel, not a public library entrypoint).
 
 ## First run
 
@@ -235,6 +245,23 @@ The tool supports `site:`, `-site:`, `filetype:` constraints and `recency` filte
 - MCP: `~/.cletus/mcp.json`, `.cletus/mcp.json` (project servers require trust). Servers connect in the background, so the TUI opens immediately; `MCP ready` appears when tools are registered.
 
 Project trust is requested on first interactive run in a directory that has `.cletus` resources, or granted with `--trust`. Untrusted project resources are ignored, so a cloned repository cannot inject instructions, tools, or commands without your approval.
+
+## Development
+
+```bash
+pnpm build       # typecheck packages and bundle the CLI into packages/coding-agent/dist
+pnpm typecheck   # run tsc without overwriting the bundled dist/
+pnpm test        # run unit tests (Vitest forks pass --experimental-ffi automatically)
+pnpm test:e2e    # build and run offline E2E scripts against local fake provider servers
+```
+
+An optional PTY-based TUI end-to-end test (`scripts/e2e-new-session.py`) verifies `/new` status-bar reset in a real terminal emulator. Because it requires the external Python `pyte` package and a PTY, it is kept separate from `pnpm test:e2e`:
+
+```bash
+pip3 install pyte
+pnpm build
+python3 scripts/e2e-new-session.py
+```
 
 ## License
 

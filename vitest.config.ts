@@ -9,7 +9,6 @@ export default defineConfig({
       "@cletus/ai": `${root}packages/ai/src/index.ts`,
       "@cletus/agent": `${root}packages/agent/src/index.ts`,
       "@cletus/tui": `${root}packages/tui/src/index.ts`,
-      "@cletus/coding-agent": `${root}packages/coding-agent/src/index.ts`,
     },
   },
   test: {
@@ -17,5 +16,10 @@ export default defineConfig({
     environment: "node",
     testTimeout: 15000,
     pool: "forks",
+    poolOptions: {
+      forks: {
+        execArgv: ["--experimental-ffi", "--disable-warning=ExperimentalWarning"],
+      },
+    },
   },
 });
