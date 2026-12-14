@@ -1,6 +1,7 @@
 import {
   BoxRenderable,
   InputRenderable,
+  ScrollBoxRenderable,
   TextRenderable,
   type CliRenderer,
   type KeyEvent,
@@ -25,6 +26,7 @@ type ConfirmState = {
 type InputModalState = {
   title: string;
   box: BoxRenderable;
+  titleText: TextRenderable;
   input: InputRenderable;
   resolve: (value: string | undefined) => void;
 };
@@ -33,6 +35,7 @@ export type ModalsHost = {
   getRenderer: () => CliRenderer | undefined;
   getRoot: () => BoxRenderable | undefined;
   getTheme: () => Theme;
+  isStopped: () => boolean;
   keybindings: KeybindingsManager;
   notify: (text: string, level?: NoticeLevel) => void;
   hideCompletion: () => void;
@@ -48,10 +51,50 @@ function intercept(key: KeyEvent): void {
   key.stopPropagation();
 }
 
+function countWrappedLines(text: string, width: number): number {
+  const maxW = Math.max(1, width);
+  let total = 0;
+  for (const line of text.split("\n")) {
+    if (line.length === 0) {
+      total += 1;
+      continue;
+    }
+    let current = 0;
+    let lineCount = 1;
+    for (const token of line.split(/(\s+)/)) {
+      if (!token) continue;
+      if (current === 0) {
+        if (token.length <= maxW) {
+          current = token.length;
+        } else {
+          const extra = Math.ceil(token.length / maxW) - 1;
+          lineCount += extra;
+          current = token.length - extra * maxW;
+        }
+      } else if (current + token.length <= maxW) {
+        current += token.length;
+      } else {
+        lineCount += 1;
+        const trimmed = token.trimStart();
+        if (trimmed.length <= maxW) {
+          current = trimmed.length;
+        } else {
+          const extra = Math.ceil(trimmed.length / maxW) - 1;
+          lineCount += extra;
+          current = trimmed.length - extra * maxW;
+        }
+      }
+    }
+    total += lineCount;
+  }
+  return Math.max(1, total);
+}
+
 export class ModalsController {
   private readonly host: ModalsHost;
   private modal: ConfirmState | undefined;
   private modalBox: BoxRenderable | undefined;
+  private modalScroll: ScrollBoxRenderable | undefined;
   private selectState: SelectState | undefined;
   private selectBox: BoxRenderable | undefined;
   private inputModal: InputModalState | undefined;
@@ -81,6 +124,9 @@ export class ModalsController {
   }
 
   confirm(title: string, message: string): Promise<ModalDecision> {
+    if (this.host.isStopped() || !this.host.getRenderer() || !this.host.getRoot()) {
+      return Promise.resolve("deny");
+    }
     this.host.hideCompletion();
     this.modal?.resolve("deny");
     const state = Promise.withResolvers<ModalDecision>();
@@ -93,6 +139,9 @@ export class ModalsController {
     title: string,
     items: Array<{ label: string; value: string }>,
   ): Promise<string | undefined> {
+    if (this.host.isStopped() || !this.host.getRenderer() || !this.host.getRoot()) {
+      return Promise.resolve(undefined);
+    }
     if (items.length === 0) {
       this.host.notify("Nothing to select", "warn");
       return Promise.resolve(undefined);
@@ -108,7 +157,8 @@ export class ModalsController {
   promptInput(title: string, placeholder: string): Promise<string | undefined> {
     const renderer = this.host.getRenderer();
     const root = this.host.getRoot();
-    if (!renderer || !root) return Promise.resolve(undefined);
+    if (this.host.isStopped() || !renderer || !root) return Promise.resolve(undefined);
+    this.host.hideCompletion();
     this.inputModal?.resolve(undefined);
     this.inputModal?.box.destroyRecursively();
     const theme = this.host.getTheme();
@@ -128,15 +178,14 @@ export class ModalsController {
       flexDirection: "column",
       zIndex: 120,
     });
-    box.add(
-      new TextRenderable(renderer, {
-        content: title,
-        fg: this.color("accent"),
-        wrapMode: "none",
-        truncate: true,
-        width: "100%",
-      }),
-    );
+    const titleText = new TextRenderable(renderer, {
+      content: title,
+      fg: this.color("accent"),
+      wrapMode: "none",
+      truncate: true,
+      width: "100%",
+    });
+    box.add(titleText);
     const input: InputRenderable = new InputRenderable(renderer, {
       width: "100%",
       placeholder,
@@ -151,7 +200,8 @@ export class ModalsController {
     box.add(input);
     root.add(box);
     this.host.blurEditor();
-    this.inputModal = { title, box, input, resolve: state.resolve };
+    this.host.blurManagerInput();
+    this.inputModal = { title, box, titleText, input, resolve: state.resolve };
     input.focus();
     this.host.updateFooter();
     renderer.requestRender();
@@ -176,6 +226,18 @@ export class ModalsController {
     else if (bindings.matches(key, "modalSession")) this.finishModal("session");
     else if (bindings.matches(key, "modalDeny") || bindings.matches(key, "cancel")) {
       this.finishModal("deny");
+    } else if (key.name === "up") {
+      this.modalScroll?.scrollBy(-1);
+      this.host.getRenderer()?.requestRender();
+    } else if (key.name === "down") {
+      this.modalScroll?.scrollBy(1);
+      this.host.getRenderer()?.requestRender();
+    } else if (bindings.matches(key, "scrollUp")) {
+      this.modalScroll?.scrollBy(-5);
+      this.host.getRenderer()?.requestRender();
+    } else if (bindings.matches(key, "scrollDown")) {
+      this.modalScroll?.scrollBy(5);
+      this.host.getRenderer()?.requestRender();
     }
   }
 
@@ -185,7 +247,7 @@ export class ModalsController {
     if (!state) return;
     if (key.name === "up") state.index = Math.max(0, state.index - 1);
     else if (key.name === "down") state.index = Math.min(state.items.length - 1, state.index + 1);
-    else if (key.name === "return") {
+    else if (key.name === "return" || key.name === "enter") {
       this.finishSelect(state.items[state.index]?.value);
       return;
     } else if (key.name === "escape") {
@@ -212,20 +274,36 @@ export class ModalsController {
     if (this.inputModal) {
       this.inputModal.box.backgroundColor = theme.background;
       this.inputModal.box.borderColor = theme.colors.accent;
+      this.inputModal.titleText.fg = theme.colors.accent;
+      this.inputModal.input.backgroundColor = theme.colors.inputBg;
+      this.inputModal.input.textColor = theme.colors.inputText;
+      this.inputModal.input.focusedBackgroundColor = theme.colors.inputBg;
+      this.inputModal.input.focusedTextColor = theme.colors.inputText;
+      this.inputModal.input.cursorColor = theme.colors.inputFocus;
+      this.inputModal.input.placeholderColor = theme.colors.inputPlaceholder;
     }
     if (this.modal) this.renderModal();
     if (this.selectState) this.renderSelect();
   }
 
   dispose(): void {
-    this.modal?.resolve("deny");
+    const modal = this.modal;
     this.modal = undefined;
+    this.modalBox?.destroyRecursively();
     this.modalBox = undefined;
-    this.inputModal?.resolve(undefined);
+    this.modalScroll = undefined;
+    modal?.resolve("deny");
+
+    const inputModal = this.inputModal;
     this.inputModal = undefined;
-    this.selectState?.resolve(undefined);
+    inputModal?.box.destroyRecursively();
+    inputModal?.resolve(undefined);
+
+    const selectState = this.selectState;
     this.selectState = undefined;
+    this.selectBox?.destroyRecursively();
     this.selectBox = undefined;
+    selectState?.resolve(undefined);
   }
 
   private color(token: ThemeToken): string {
@@ -238,8 +316,10 @@ export class ModalsController {
     this.inputModal = undefined;
     modal.box.destroyRecursively();
     modal.resolve(value);
-    this.host.focusEditor();
-    this.host.updateFooter();
+    if (!this.host.isStopped()) {
+      this.host.restoreFocus();
+      this.host.updateFooter();
+    }
   }
 
   private finishModal(decision: ModalDecision): void {
@@ -247,9 +327,12 @@ export class ModalsController {
     this.modal = undefined;
     this.modalBox?.destroyRecursively();
     this.modalBox = undefined;
+    this.modalScroll = undefined;
     modal?.resolve(decision);
-    this.host.restoreFocus();
-    this.host.updateFooter();
+    if (!this.host.isStopped()) {
+      this.host.restoreFocus();
+      this.host.updateFooter();
+    }
   }
 
   private finishSelect(value: string | undefined): void {
@@ -259,8 +342,10 @@ export class ModalsController {
     this.selectBox?.destroyRecursively();
     this.selectBox = undefined;
     state.resolve(value);
-    this.host.restoreFocus();
-    this.host.updateFooter();
+    if (!this.host.isStopped()) {
+      this.host.restoreFocus();
+      this.host.updateFooter();
+    }
   }
 
   private renderModal(): void {
@@ -269,20 +354,47 @@ export class ModalsController {
     if (!renderer || !root || !this.modal) return;
     const theme = this.host.getTheme();
     this.modalBox?.destroyRecursively();
+    this.modalBox = undefined;
+    this.modalScroll = undefined;
     this.host.blurEditor();
     this.host.blurManagerInput();
+
+    const bindings = this.host.keybindings;
+    const hintsText = `[${bindings.get("modalAllow")[0]}] allow once   [${bindings.get("modalSession")[0]}] allow for session   [${bindings.get("modalDeny")[0]}] deny`;
+    const viewportW = Math.max(20, renderer.width);
+    const viewportH = Math.max(6, renderer.height);
+    // 80% box width minus border (2), horizontal padding (2), and 1 col for scrollbar
+    const innerW = Math.max(12, Math.floor(viewportW * 0.8) - 5);
+    const hintLines = countWrappedLines(hintsText, innerW);
+    const messageLines = countWrappedLines(this.modal.message, innerW);
+
+    const maxBoxHeight = Math.max(
+      4 + hintLines,
+      Math.min(viewportH - 2, Math.floor(viewportH * 0.85)),
+    );
+    const normalFixedRows = 4 + 1 + 1 + 1 + hintLines; // border(2) + padY(2) + title(1) + 2 gaps + hints
+    const compact = maxBoxHeight <= normalFixedRows;
+    const paddingY = compact ? 0 : 1;
+    const gap = compact ? 0 : 1;
+    const fixedRows = 2 + paddingY * 2 + 1 + gap * 2 + hintLines;
+    const maxMessageHeight = Math.max(1, maxBoxHeight - fixedRows);
+    const messageHeight = Math.min(messageLines, maxMessageHeight);
+    const boxHeight = Math.min(viewportH, fixedRows + messageHeight);
+    const top = Math.max(0, Math.floor((viewportH - boxHeight) / 2));
+
     const box = new BoxRenderable(renderer, {
       id: "permission-modal",
       position: "absolute",
-      top: "28%",
+      top,
       left: "10%",
       width: "80%",
-      height: 10,
+      height: boxHeight,
       border: true,
       borderStyle: "rounded",
       borderColor: this.color("warning"),
       backgroundColor: theme.background,
-      padding: 1,
+      paddingX: 1,
+      paddingY,
       flexDirection: "column",
       zIndex: 130,
     });
@@ -293,29 +405,48 @@ export class ModalsController {
         wrapMode: "none",
         truncate: true,
         width: "100%",
+        height: 1,
+        flexShrink: 0,
       }),
     );
-    box.add(
+    const scroll = new ScrollBoxRenderable(renderer, {
+      id: "permission-modal-body",
+      width: "100%",
+      height: messageHeight,
+      flexGrow: 1,
+      minHeight: 1,
+      marginTop: gap,
+      scrollbarOptions: {
+        trackOptions: {
+          foregroundColor: theme.colors.border,
+          backgroundColor: theme.background,
+        },
+      },
+    });
+    scroll.focusable = false;
+    scroll.add(
       new TextRenderable(renderer, {
         content: this.modal.message,
         fg: this.color("fg"),
         wrapMode: "word",
         width: "100%",
-        marginTop: 1,
       }),
     );
-    const bindings = this.host.keybindings;
+    box.add(scroll);
     box.add(
       new TextRenderable(renderer, {
-        content: `[${bindings.get("modalAllow")[0]}] allow once   [${bindings.get("modalSession")[0]}] allow for session   [${bindings.get("modalDeny")[0]}] deny`,
+        content: hintsText,
         fg: this.color("muted"),
         wrapMode: "word",
         width: "100%",
-        marginTop: 1,
+        height: hintLines,
+        flexShrink: 0,
+        marginTop: gap,
       }),
     );
     root.add(box);
     this.modalBox = box;
+    this.modalScroll = scroll;
     this.host.updateFooter();
     renderer.requestRender();
   }

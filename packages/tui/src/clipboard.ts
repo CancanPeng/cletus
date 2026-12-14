@@ -65,12 +65,14 @@ export class ClipboardController {
     if (!clipboard) return;
     try {
       const result = await clipboard.writeText(text, { destination: "best-available" });
+      if (this.host.isStopped()) return;
       if (result.host.status === "written" || result.terminal.status === "attempted") {
         this.host.toast(`Copied ${text.length} chars`);
       } else {
         this.host.notify("Clipboard write failed", "warn");
       }
     } catch (error) {
+      if (this.host.isStopped()) return;
       this.host.notify(error instanceof Error ? error.message : String(error), "error");
     }
   }
@@ -89,10 +91,13 @@ export class ClipboardController {
     if (!textarea) return;
     const clipboard = this.getClipboard();
     if (!clipboard) return;
+    const canInsert = (): boolean =>
+      !this.host.isStopped() && this.host.canInsertText() && textarea.focused;
     try {
       const result = await clipboard.read({
         preferredTypes: ["image/png", "image/jpeg", "text/plain"],
       });
+      if (this.host.isStopped()) return;
       if (result.status !== "read") {
         this.host.notify(
           result.status === "empty" ? "Clipboard is empty" : `Clipboard read: ${result.status}`,
@@ -100,10 +105,9 @@ export class ClipboardController {
         );
         return;
       }
-      const canInsert = this.host.canInsertText() && textarea.focused;
       const { mimeType, bytes } = result.representation;
       if (mimeType === "image/png" || mimeType === "image/jpeg") {
-        if (!canInsert) return;
+        if (!canInsert()) return;
         if (!this.host.attachImage) {
           this.host.notify("Image paste not available", "warn");
           return;
@@ -117,20 +121,26 @@ export class ClipboardController {
           return;
         }
         const attachment = await this.host.attachImage(bytes, mimeType);
+        if (this.host.isStopped()) return;
         if (!attachment) {
           this.host.notify("Could not save pasted image", "warn");
           return;
         }
-        if (this.host.isStopped()) return;
+        if (!canInsert()) return;
+        if (this.pendingImages.length >= MAX_PENDING_IMAGES) {
+          this.host.notify("At most 10 images per message", "warn");
+          return;
+        }
         this.pendingImages.push(attachment);
         textarea.insertText(`[图片 #${this.pendingImages.length}]`);
         return;
       }
       const text = stripAnsiSequences(decodePasteBytes(bytes));
-      if (text && canInsert) {
+      if (text && canInsert()) {
         textarea.insertText(text);
       }
     } catch (error) {
+      if (this.host.isStopped()) return;
       this.host.notify(error instanceof Error ? error.message : String(error), "error");
     }
   }

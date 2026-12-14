@@ -6,6 +6,23 @@ import { TuiApp, type SlashCommand } from "../src/app.js";
 import { KeybindingsManager } from "../src/keybindings.js";
 import { getTheme } from "../src/theme.js";
 
+async function waitUntil(
+  predicate: () => boolean,
+  flush: () => Promise<void>,
+  timeoutMs = 3000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await flush();
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  await flush();
+  if (!predicate()) {
+    throw new Error(`waitUntil timed out after ${timeoutMs}ms`);
+  }
+}
+
 function fakeClipboard(mimeType: string, bytes: Uint8Array): ClipboardService {
   return {
     read: async () => ({ status: "read", representation: { mimeType, bytes } }),
@@ -178,8 +195,7 @@ describe("TuiApp", () => {
     expect(lines[row]!.indexOf("│ Copied")).toBeGreaterThan(60);
     // It is a toast, not a transcript notice.
     expect(ctx.captureCharFrame()).not.toContain("! Copied 9 chars");
-    await new Promise((resolve) => setTimeout(resolve, 2100));
-    await ctx.flush();
+    await waitUntil(() => !ctx.captureCharFrame().includes("Copied 9 chars"), ctx.flush, 3500);
     expect(ctx.captureCharFrame()).not.toContain("Copied 9 chars");
     ctx.app.stop();
     await ctx.dispose();
@@ -507,14 +523,14 @@ describe("TuiApp", () => {
     // Indeterminate bar: 24 cells, 6 filled, bouncing.
     expect(first).toContain("█".repeat(6));
     expect(first).toContain("░".repeat(18));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    await ctx.flush();
-    const moved = ctx.captureCharFrame();
-    expect(moved).toContain("█".repeat(6));
     // The bar must actually move, not render a static strip.
     const barOf = (frame: string): string =>
       frame.split("\n").find((line) => line.includes("█")) ?? "";
-    expect(barOf(moved)).not.toBe(barOf(first));
+    const firstBar = barOf(first);
+    await waitUntil(() => barOf(ctx.captureCharFrame()) !== firstBar, ctx.flush, 2000);
+    const moved = ctx.captureCharFrame();
+    expect(moved).toContain("█".repeat(6));
+    expect(barOf(moved)).not.toBe(firstBar);
     ctx.app.updateBlock("compact-1", { kind: "progress", status: "done", detail: "38k → 24k" });
     await ctx.flush();
     const done = ctx.captureCharFrame();
@@ -838,9 +854,7 @@ describe("TuiApp", () => {
     await ctx.flush();
 
     ctx.mockInput.typeText("pdf");
-    await ctx.flush();
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    await ctx.flush();
+    await waitUntil(() => ctx.captureCharFrame().includes("pdf · a/skills"), ctx.flush);
     expect(queries.at(-1)).toBe("pdf");
     expect(ctx.captureCharFrame()).toContain("pdf · a/skills");
 
@@ -877,9 +891,7 @@ describe("TuiApp", () => {
     ]);
     await ctx.flush();
     ctx.mockInput.typeText("pdf");
-    await ctx.flush();
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    await ctx.flush();
+    await waitUntil(() => ctx.captureCharFrame().includes("skills.sh returned 500"), ctx.flush);
     expect(ctx.captureCharFrame()).toContain("skills.sh returned 500");
     expect(ctx.captureCharFrame()).toContain("[Search]");
 
@@ -895,6 +907,7 @@ describe("TuiApp", () => {
   it("ignores results from aborted searches", async () => {
     const ctx = await setupApp();
     const settled: string[] = [];
+    const started: string[] = [];
     const done = ctx.app.manageTabs("Skills", [
       {
         kind: "search",
@@ -902,6 +915,7 @@ describe("TuiApp", () => {
         title: "Search",
         placeholder: "pdf",
         search: async (query, signal) => {
+          started.push(query);
           await new Promise((resolve) => setTimeout(resolve, query === "p" ? 120 : 5));
           if (signal.aborted) {
             settled.push(`aborted:${query}`);
@@ -915,11 +929,12 @@ describe("TuiApp", () => {
     ]);
     await ctx.flush();
     ctx.mockInput.typeText("p");
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await waitUntil(() => started.includes("p"), ctx.flush);
     ctx.mockInput.typeText("d");
-    await ctx.flush();
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    await ctx.flush();
+    await waitUntil(
+      () => settled.includes("aborted:p") && ctx.captureCharFrame().includes("fresh result"),
+      ctx.flush,
+    );
     expect(settled).toContain("aborted:p");
     expect(ctx.captureCharFrame()).toContain("fresh result");
     expect(ctx.captureCharFrame()).not.toContain("stale result");
@@ -950,9 +965,7 @@ describe("TuiApp", () => {
     ]);
     await ctx.flush();
     await ctx.mockInput.typeText("c");
-    await ctx.flush();
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    await ctx.flush();
+    await waitUntil(() => ctx.captureCharFrame().includes("c · a/b"), ctx.flush);
     ctx.resize(120, 58);
     await ctx.flush();
     ctx.mockInput.pressEnter();
@@ -992,9 +1005,7 @@ describe("TuiApp", () => {
     ]);
     await ctx.flush();
     ctx.mockInput.typeText("c");
-    await ctx.flush();
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    await ctx.flush();
+    await waitUntil(() => ctx.captureCharFrame().includes("c · a/b"), ctx.flush);
     ctx.mockInput.pressEnter();
     await ctx.flush();
     ctx.mockInput.pressKey("n");

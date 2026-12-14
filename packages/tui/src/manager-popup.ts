@@ -32,6 +32,7 @@ type ManagerState = {
   debounce: NodeJS.Timeout | undefined;
   controller: AbortController | undefined;
   resolve: () => void;
+  closing: boolean;
   box: BoxRenderable | undefined;
   headerRow: TextRenderable | undefined;
   tabRow: TextRenderable | undefined;
@@ -42,6 +43,7 @@ export type ManagerPopupHost = {
   getRenderer: () => CliRenderer | undefined;
   getRoot: () => BoxRenderable | undefined;
   getTheme: () => Theme;
+  isStopped: () => boolean;
   hideCompletion: () => void;
   blurEditor: () => void;
   focusEditor: () => void;
@@ -52,6 +54,24 @@ export type ManagerPopupHost = {
 function intercept(key: KeyEvent): void {
   key.preventDefault();
   key.stopPropagation();
+}
+
+function isEnterKey(key: KeyEvent): boolean {
+  return key.name === "return" || key.name === "enter";
+}
+
+function searchActionLabel(manager: ManagerState, tab: ManagedSearchTab): string {
+  if (tab.actionLabel) return tab.actionLabel;
+  return manager.title.toLowerCase() === "skills" ? "install" : "select";
+}
+
+function promptActionLabel(tab: ManagedPromptTab): string {
+  if (tab.actionLabel) return tab.actionLabel;
+  const id = tab.id.toLowerCase();
+  const title = tab.title.toLowerCase();
+  if (id === "install" || title === "install") return "install";
+  if (id === "new" || title === "new") return "create";
+  return "submit";
 }
 
 export function filterManagedItems(items: ManagedItem[], query: string): ManagedItem[] {
@@ -69,7 +89,31 @@ export class ManagerPopupController {
   }
 
   isOpen(): boolean {
+    return this.manager !== undefined && !this.manager.closing;
+  }
+
+  isBlockingInput(): boolean {
     return this.manager !== undefined;
+  }
+
+  activeTitle(): string | undefined {
+    return this.manager && !this.manager.closing ? this.manager.title : undefined;
+  }
+
+  footerHint(): string | undefined {
+    const manager = this.manager;
+    if (!manager || manager.closing) return undefined;
+    const tab = manager.tabs[manager.tabIndex];
+    if (!tab) return undefined;
+    if (tab.kind === "search") {
+      return `↑↓ pick · enter ${searchActionLabel(manager, tab)} · esc back`;
+    }
+    if (tab.kind === "prompt") {
+      return `enter ${promptActionLabel(tab)} · esc back`;
+    }
+    return tab.onOpen
+      ? "type filter · ↑↓ move · space cycle · enter open · esc close"
+      : "type filter · ↑↓ move · space cycle · enter/esc close";
   }
 
   blurInput(): void {
@@ -77,14 +121,17 @@ export class ManagerPopupController {
   }
 
   focusInput(): boolean {
-    if (!this.manager?.input) return false;
+    if (!this.manager || this.manager.closing || !this.manager.input) return false;
     this.manager.input.focus();
     return true;
   }
 
   open(title: string, tabs: ManagedTab[]): Promise<void> {
+    if (this.host.isStopped() || !this.host.getRenderer() || !this.host.getRoot()) {
+      return Promise.resolve();
+    }
     this.host.hideCompletion();
-    if (this.manager) this.destroy();
+    if (this.manager) this.dispose();
     const state = Promise.withResolvers<void>();
     this.manager = {
       title,
@@ -103,6 +150,7 @@ export class ManagerPopupController {
       debounce: undefined,
       controller: undefined,
       resolve: state.resolve,
+      closing: false,
       box: undefined,
       headerRow: undefined,
       tabRow: undefined,
@@ -113,34 +161,47 @@ export class ManagerPopupController {
   }
 
   close(): void {
-    if (!this.manager) return;
-    this.destroy();
-    this.host.focusEditor();
-    this.host.updateFooter();
+    const manager = this.manager;
+    if (!manager || manager.closing) return;
+    this.destroyUi(manager);
+    this.finishClose(manager);
   }
 
   applyTheme(theme: Theme): void {
-    if (this.manager?.box) {
-      this.manager.box.backgroundColor = theme.background;
-      this.manager.box.borderColor = theme.colors.accent;
+    const manager = this.manager;
+    if (!manager || manager.closing) return;
+    if (manager.box) {
+      manager.box.backgroundColor = theme.background;
+      manager.box.borderColor = theme.colors.accent;
     }
-    if (this.manager) this.render();
+    if (manager.headerRow) {
+      manager.headerRow.fg = theme.colors.accent;
+    }
+    if (manager.tabRow) {
+      manager.tabRow.fg = theme.colors.muted;
+    }
+    if (manager.input) {
+      manager.input.backgroundColor = theme.colors.inputBg;
+      manager.input.textColor = theme.colors.inputText;
+      manager.input.focusedBackgroundColor = theme.colors.inputBg;
+      manager.input.focusedTextColor = theme.colors.inputText;
+      manager.input.cursorColor = theme.colors.inputFocus;
+      manager.input.placeholderColor = theme.colors.inputPlaceholder;
+    }
+    this.render();
   }
 
   dispose(): void {
     const manager = this.manager;
     if (!manager) return;
     this.manager = undefined;
-    clearTimeout(manager.debounce);
-    manager.debounce = undefined;
-    manager.controller?.abort();
-    manager.controller = undefined;
+    this.destroyUi(manager);
     manager.resolve();
   }
 
   handleKey(key: KeyEvent): void {
     const manager = this.manager;
-    if (!manager) return;
+    if (!manager || manager.closing) return;
     if (key.name === "tab") {
       intercept(key);
       manager.tabIndex = key.shift
@@ -158,7 +219,7 @@ export class ManagerPopupController {
     if (tab.kind !== "list") {
       if (
         key.name === "escape" ||
-        key.name === "return" ||
+        isEnterKey(key) ||
         key.name === "up" ||
         key.name === "down"
       ) {
@@ -168,10 +229,13 @@ export class ManagerPopupController {
       return;
     }
     intercept(key);
-    if (key.name === "return") {
+    if (isEnterKey(key)) {
       const item = this.visibleItems()[manager.index];
-      this.close();
-      if (item && tab.onOpen) tab.onOpen(item);
+      if (item && tab.onOpen) {
+        this.closeAndRun(() => tab.onOpen!(item));
+      } else {
+        this.close();
+      }
       return;
     }
     if (key.name === "escape") {
@@ -208,9 +272,7 @@ export class ManagerPopupController {
       const index = item.states.indexOf(item.state);
       item.state = item.states[(index + 1) % item.states.length] ?? item.states[0] ?? item.state;
       this.render();
-      void Promise.resolve(tab.onCycle(item.id, item.state)).catch((error: unknown) => {
-        this.host.notify(error instanceof Error ? error.message : String(error), "error");
-      });
+      this.runSafe(() => tab.onCycle(item.id, item.state));
       return;
     }
     if (!key.ctrl && !key.meta && !key.option && !key.super) {
@@ -238,10 +300,7 @@ export class ManagerPopupController {
     return filterManagedItems(this.items(), manager.filter);
   }
 
-  private destroy(): void {
-    const manager = this.manager;
-    if (!manager) return;
-    this.manager = undefined;
+  private destroyUi(manager: ManagerState): void {
     clearTimeout(manager.debounce);
     manager.debounce = undefined;
     manager.controller?.abort();
@@ -249,24 +308,93 @@ export class ManagerPopupController {
     manager.inputBox?.destroyRecursively();
     manager.inputBox = undefined;
     manager.input = undefined;
+    manager.inputTabId = undefined;
     manager.box?.destroyRecursively();
+    manager.box = undefined;
+    manager.headerRow = undefined;
+    manager.tabRow = undefined;
+    manager.bodyBox = undefined;
+  }
+
+  private finishClose(manager: ManagerState): void {
+    if (this.manager !== manager) return;
+    this.manager = undefined;
     manager.resolve();
+    if (!this.host.isStopped()) {
+      this.host.focusEditor();
+      this.host.updateFooter();
+      this.host.getRenderer()?.requestRender();
+    }
+  }
+
+  private closeAndRun(action: () => Promise<void> | void): void {
+    const manager = this.manager;
+    if (!manager || manager.closing) return;
+    manager.closing = true;
+    this.destroyUi(manager);
+    this.host.blurEditor();
+    this.host.updateFooter();
+    this.host.getRenderer()?.requestRender();
+
+    let result: Promise<void> | void;
+    try {
+      result = action();
+    } catch (error: unknown) {
+      if (!this.host.isStopped()) {
+        this.host.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+      this.finishClose(manager);
+      return;
+    }
+
+    void Promise.resolve(result)
+      .catch((error: unknown) => {
+        if (this.host.isStopped()) return;
+        this.host.notify(error instanceof Error ? error.message : String(error), "error");
+      })
+      .finally(() => {
+        this.finishClose(manager);
+      });
+  }
+
+  private runSafe(action: () => Promise<void> | void): void {
+    try {
+      void Promise.resolve(action()).catch((error: unknown) => {
+        if (this.host.isStopped()) return;
+        this.host.notify(error instanceof Error ? error.message : String(error), "error");
+      });
+    } catch (error: unknown) {
+      if (this.host.isStopped()) return;
+      this.host.notify(error instanceof Error ? error.message : String(error), "error");
+    }
   }
 
   /** Reload the list tab's items, if it knows how. Keeps the popup open. */
   private refreshList(): void {
     const manager = this.manager;
     const tab = manager?.tabs[manager.tabIndex];
-    if (!manager || tab?.kind !== "list" || !tab.refresh) return;
-    void tab
-      .refresh()
+    if (!manager || manager.closing || tab?.kind !== "list" || !tab.refresh) return;
+    let pending: Promise<ManagedItem[]>;
+    try {
+      pending = Promise.resolve(tab.refresh());
+    } catch (error: unknown) {
+      if (!this.host.isStopped()) {
+        this.host.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+      return;
+    }
+    void pending
       .then((items) => {
-        if (this.manager !== manager) return;
+        if (this.manager !== manager || manager.closing || this.host.isStopped()) return;
         tab.items = items;
-        this.render();
+        if (manager.tabs[manager.tabIndex] === tab) {
+          const visible = this.visibleItems();
+          manager.index = visible.length === 0 ? 0 : Math.min(manager.index, visible.length - 1);
+          this.render();
+        }
       })
       .catch((error: unknown) => {
-        if (this.manager !== manager) return;
+        if (this.manager !== manager || manager.closing || this.host.isStopped()) return;
         this.host.notify(error instanceof Error ? error.message : String(error), "error");
       });
   }
@@ -278,6 +406,7 @@ export class ManagerPopupController {
     manager.debounce = undefined;
     manager.controller?.abort();
     manager.controller = undefined;
+    manager.query = "";
     manager.searching = false;
     manager.searchError = undefined;
     manager.results = [];
@@ -285,7 +414,7 @@ export class ManagerPopupController {
 
   private handleInputKey(key: KeyEvent, tab: ManagedSearchTab | ManagedPromptTab): void {
     const manager = this.manager;
-    if (!manager) return;
+    if (!manager || manager.closing) return;
     if (key.name === "escape") {
       const back = manager.tabs.findIndex((candidate) => candidate.kind === "list");
       if (back < 0) {
@@ -310,26 +439,23 @@ export class ManagerPopupController {
       this.host.getRenderer()?.requestRender();
       return;
     }
-    if (key.name === "return") {
+    if (isEnterKey(key)) {
       if (tab.kind === "search") {
         const result = manager.results[manager.resultIndex];
         if (!result) return;
-        void Promise.resolve(tab.onAccept(result)).catch((error: unknown) => {
-          this.host.notify(error instanceof Error ? error.message : String(error), "error");
-        });
+        this.runSafe(() => tab.onAccept(result));
         return;
       }
       const value = manager.input?.value.trim() ?? "";
       if (!value) return;
-      if (tab.closeOnSubmit) this.close();
-      void Promise.resolve(tab.onSubmit(value)).catch((error: unknown) => {
-        this.host.notify(error instanceof Error ? error.message : String(error), "error");
-      });
-      if (!tab.closeOnSubmit) {
-        manager.input?.setText("");
-        this.renderBody();
-        this.host.getRenderer()?.requestRender();
+      if (tab.closeOnSubmit) {
+        this.closeAndRun(() => tab.onSubmit(value));
+        return;
       }
+      this.runSafe(() => tab.onSubmit(value));
+      manager.input?.setText("");
+      this.renderBody();
+      this.host.getRenderer()?.requestRender();
     }
   }
 
@@ -394,24 +520,40 @@ export class ManagerPopupController {
     manager.searching = true;
     this.render();
     manager.debounce = setTimeout(() => {
+      manager.debounce = undefined;
+      if (this.manager !== manager || manager.closing || this.host.isStopped()) return;
       void this.runSearch(tab, query);
     }, 250);
   }
 
   private async runSearch(tab: ManagedSearchTab, query: string): Promise<void> {
     const manager = this.manager;
-    if (!manager) return;
+    if (!manager || manager.closing || this.host.isStopped()) return;
     const controller = new AbortController();
     manager.controller = controller;
     try {
       const results = await tab.search(query, controller.signal);
-      if (this.manager !== manager || controller.signal.aborted) return;
+      if (
+        this.manager !== manager ||
+        manager.closing ||
+        this.host.isStopped() ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       manager.results = results;
       manager.resultIndex = 0;
       manager.searching = false;
       manager.searchError = undefined;
     } catch (error) {
-      if (this.manager !== manager || controller.signal.aborted) return;
+      if (
+        this.manager !== manager ||
+        manager.closing ||
+        this.host.isStopped() ||
+        controller.signal.aborted
+      ) {
+        return;
+      }
       manager.searching = false;
       manager.searchError = error instanceof Error ? error.message : String(error);
     }
@@ -486,7 +628,8 @@ export class ManagerPopupController {
       tab?.kind === "list" && total > 0
         ? `${manager.title}  ${visible.length}/${total}`
         : manager.title;
-    const active = tab?.kind === "list" ? manager.filter : manager.query;
+    const active =
+      tab?.kind === "list" ? manager.filter : tab?.kind === "search" ? manager.query : "";
     manager.headerRow.content = active ? `${counts}  /${active}` : counts;
     manager.tabRow.content = manager.tabs
       .map((candidate, index) =>
@@ -524,12 +667,12 @@ export class ManagerPopupController {
       } else if (manager.searching) {
         body.add(text("searching…", this.color("muted")));
       } else if (manager.results.length === 0) {
-        body.add(
-          text(
-            manager.query ? "no results" : "type to search skills.sh",
-            this.color("muted"),
-          ),
-        );
+        const emptyHint =
+          tab.emptyHint ??
+          (manager.title.toLowerCase() === "skills"
+            ? "type to search skills.sh"
+            : "type to search");
+        body.add(text(manager.query ? "no results" : emptyHint, this.color("muted")));
       }
       const rows = Math.min(6, manager.results.length);
       const start = Math.max(0, Math.min(manager.resultIndex - 2, manager.results.length - rows));
@@ -544,11 +687,16 @@ export class ManagerPopupController {
           ),
         );
       }
-      body.add(text("↑↓ pick · enter install · esc back", this.color("muted")));
+      body.add(
+        text(
+          `↑↓ pick · enter ${searchActionLabel(manager, tab)} · esc back`,
+          this.color("muted"),
+        ),
+      );
       return;
     }
     if (tab.kind === "prompt") {
-      body.add(text("enter install · esc back", this.color("muted")));
+      body.add(text(`enter ${promptActionLabel(tab)} · esc back`, this.color("muted")));
       return;
     }
     const visible = this.visibleItems();
@@ -571,6 +719,13 @@ export class ManagerPopupController {
         }),
       );
     }
-    body.add(text("type to filter · space cycle · esc clear/close", this.color("muted")));
+    body.add(
+      text(
+        tab.onOpen
+          ? "type to filter · space cycle · enter open · esc clear/close"
+          : "type to filter · space cycle · esc clear/close",
+        this.color("muted"),
+      ),
+    );
   }
 }

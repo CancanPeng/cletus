@@ -23,8 +23,8 @@ export type ManagedListTab = {
   items: ManagedItem[];
   onCycle: (id: string, state: string) => Promise<void> | void;
   refresh?: () => Promise<ManagedItem[]>;
-  /** Enter action: fires after the popup closes. Without it Enter just closes. */
-  onOpen?: (item: ManagedItem) => void;
+  /** Enter action: closes the popup visually and runs before manageTabs() resolves. Without it Enter just closes. */
+  onOpen?: (item: ManagedItem) => Promise<void> | void;
 };
 
 export type ManagedSearchTab = {
@@ -34,6 +34,10 @@ export type ManagedSearchTab = {
   placeholder: string;
   search: (query: string, signal: AbortSignal) => Promise<ManagedResult[]>;
   onAccept: (result: ManagedResult) => Promise<void> | void;
+  /** Optional footer action verb (e.g. "install", "select"). */
+  actionLabel?: string;
+  /** Optional hint shown when the search input is empty. */
+  emptyHint?: string;
 };
 
 export type ManagedPromptTab = {
@@ -44,6 +48,8 @@ export type ManagedPromptTab = {
   onSubmit: (value: string) => Promise<void> | void;
   /** Close the popup before onSubmit (e.g. external editor handoff). */
   closeOnSubmit?: boolean;
+  /** Optional footer action verb (e.g. "install", "create", "submit"). */
+  actionLabel?: string;
 };
 
 export type ManagedTab = ManagedListTab | ManagedSearchTab | ManagedPromptTab;

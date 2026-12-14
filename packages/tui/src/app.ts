@@ -72,6 +72,7 @@ export class TuiApp {
   private spinnerTimer: NodeJS.Timeout | undefined;
   private historyIndex = -1;
   private historyDraft = "";
+  private browsingHistory = false;
   private yolo = false;
   private started = false;
   private stopped = false;
@@ -87,6 +88,10 @@ export class TuiApp {
     if (this.stopped) return;
     const text = selection.getSelectedText();
     if (text) void this.clipboardController.writeText(text);
+  };
+
+  private readonly onRendererDestroy = (): void => {
+    this.stopInternal(true);
   };
 
   constructor(options: TuiAppOptions) {
@@ -108,9 +113,10 @@ export class TuiApp {
       getRenderer: () => this.renderer,
       getRoot: () => this.root,
       getTheme: () => this.theme,
+      isStopped: () => this.stopped,
       hideCompletion: () => this.completion.hide(),
       blurEditor: () => this.textarea?.blur(),
-      focusEditor: () => this.textarea?.focus(),
+      focusEditor: () => this.restoreFocus(),
       notify: (text, level) => this.notify(text, level),
       updateFooter: () => this.updateFooter(),
     });
@@ -119,11 +125,12 @@ export class TuiApp {
       getRenderer: () => this.renderer,
       getRoot: () => this.root,
       getTheme: () => this.theme,
+      isStopped: () => this.stopped,
       keybindings: options.keybindings,
       notify: (text, level) => this.notify(text, level),
       hideCompletion: () => this.completion.hide(),
       blurEditor: () => this.textarea?.blur(),
-      focusEditor: () => this.textarea?.focus(),
+      focusEditor: () => this.restoreFocus(),
       blurManagerInput: () => this.managerPopup.blurInput(),
       restoreFocus: () => this.restoreFocus(),
       updateFooter: () => this.updateFooter(),
@@ -133,7 +140,7 @@ export class TuiApp {
       getRenderer: () => this.renderer,
       isStopped: () => this.stopped,
       canInsertText: () =>
-        !this.stopped && !this.modals.hasAny() && !this.managerPopup.isOpen(),
+        !this.stopped && !this.modals.hasAny() && !this.managerPopup.isBlockingInput(),
       attachImage: options.attachImage,
       injectedClipboard: options.clipboard,
       notify: (text, level) => this.notify(text, level),
@@ -148,8 +155,8 @@ export class TuiApp {
   }
 
   async start(): Promise<void> {
-    if (this.started) return;
-    this.renderer =
+    if (this.started || this.stopped) return;
+    const renderer =
       this.options.renderer ??
       (await createCliRenderer({
         exitOnCtrlC: false,
@@ -158,7 +165,13 @@ export class TuiApp {
         backgroundColor: this.theme.background,
         clearOnShutdown: true,
       }));
-    this.ownsRenderer = !this.options.renderer;
+    const ownsRenderer = !this.options.renderer;
+    if (this.stopped) {
+      if (ownsRenderer && !renderer.isDestroyed) renderer.destroy();
+      return;
+    }
+    this.renderer = renderer;
+    this.ownsRenderer = ownsRenderer;
     this.started = true;
     this.renderer.setBackgroundColor(this.theme.background);
 
@@ -195,7 +208,7 @@ export class TuiApp {
       focusedTextColor: this.theme.colors.inputText,
       cursorColor: this.theme.colors.inputFocus,
       keyBindings: [{ name: "return", shift: true, action: "newline" }],
-      onSubmit: () => this.onTextareaSubmit(),
+      onSubmit: () => this.submitEditor(false),
       onContentChange: () => {
         // Typing exits history navigation; programmatic setText during
         // navigation keeps the index (content equals the recalled entry).
@@ -206,6 +219,7 @@ export class TuiApp {
             : this.historyDraft;
         if (value !== recalled) {
           this.historyIndex = -1;
+          this.browsingHistory = false;
           this.historyDraft = value;
         }
         this.completion.update(value, this.options.commands);
@@ -257,12 +271,17 @@ export class TuiApp {
 
     this.renderer.on(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
     this.renderer.on(CliRenderEvents.SELECTION, this.onSelection);
+    this.renderer.on(CliRenderEvents.DESTROY, this.onRendererDestroy);
     this.renderer.keyInput.on("keypress", this.handleKey);
     this.textarea.focus();
     this.renderer.requestRender();
   }
 
   stop(): void {
+    this.stopInternal(false);
+  }
+
+  private stopInternal(fromRendererDestroy: boolean): void {
     if (this.stopped) return;
     this.stopped = true;
     this.completion.dispose();
@@ -276,15 +295,27 @@ export class TuiApp {
     this.clipboardController.dispose();
     this.modals.dispose();
     this.managerPopup.dispose();
-    this.renderer?.keyInput.off("keypress", this.handleKey);
-    this.renderer?.off(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
-    this.renderer?.off(CliRenderEvents.SELECTION, this.onSelection);
-    if (this.ownsRenderer) {
-      this.renderer?.destroy();
-    } else {
-      this.root?.destroyRecursively();
+    const renderer = this.renderer;
+    renderer?.keyInput.off("keypress", this.handleKey);
+    renderer?.off(CliRenderEvents.FOCUSED_RENDERABLE, this.onFocusChange);
+    renderer?.off(CliRenderEvents.SELECTION, this.onSelection);
+    renderer?.off(CliRenderEvents.DESTROY, this.onRendererDestroy);
+    if (!fromRendererDestroy && renderer && !renderer.isDestroyed) {
+      if (this.ownsRenderer) {
+        renderer.destroy();
+      } else {
+        this.root?.destroyRecursively();
+      }
     }
     this.root = undefined;
+    this.renderer = undefined;
+    this.footerInfo = undefined;
+    this.editorBox = undefined;
+    this.textarea = undefined;
+    this.footerBox = undefined;
+    this.footerRow = undefined;
+    this.footerLeft = undefined;
+    this.footerRight = undefined;
     this.options.onExit?.();
   }
 
@@ -323,7 +354,7 @@ export class TuiApp {
 
   setTheme(theme: Theme): void {
     this.theme = theme;
-    if (!this.renderer) return;
+    if (!this.renderer || this.stopped) return;
     this.renderer.setBackgroundColor(theme.background);
     if (this.root) this.root.backgroundColor = theme.background;
     if (this.footerInfo) {
@@ -362,6 +393,7 @@ export class TuiApp {
 
   clearTranscript(): void {
     this.transcript.clear();
+    this.clipboardController.clearPendingImages();
   }
 
   manageTabs(title: string, tabs: ManagedTab[]): Promise<void> {
@@ -500,7 +532,25 @@ export class TuiApp {
 
   /** Focus the manager's input when it is still open, otherwise the editor. */
   private restoreFocus(): void {
-    if (!this.managerPopup.focusInput()) this.textarea?.focus();
+    if (this.stopped || this.modals.hasAny()) return;
+    if (this.managerPopup.focusInput()) return;
+    if (!this.managerPopup.isBlockingInput()) this.textarea?.focus();
+  }
+
+  private isCursorOnFirstLine(): boolean {
+    const textarea = this.textarea;
+    if (!textarea || textarea.editorView.isDestroyed) return true;
+    const total = textarea.editorView.getTotalVirtualLineCount();
+    if (total <= 1) return true;
+    return textarea.scrollY + textarea.visualCursor.visualRow <= 0;
+  }
+
+  private isCursorOnLastLine(): boolean {
+    const textarea = this.textarea;
+    if (!textarea || textarea.editorView.isDestroyed) return true;
+    const total = textarea.editorView.getTotalVirtualLineCount();
+    if (total <= 1) return true;
+    return textarea.scrollY + textarea.visualCursor.visualRow >= total - 1;
   }
 
   private intercept(key: KeyEvent): void {
@@ -509,18 +559,15 @@ export class TuiApp {
   }
 
   private handleKey = (key: KeyEvent): void => {
-    if (this.modals.hasInputModal()) {
-      this.modals.handleInputKey(key);
-      return;
-    }
     const bindings = this.options.keybindings;
     // Abort/exit stay reachable while a modal or the manager is open.
     if (bindings.matches(key, "abort") || bindings.matches(key, "exit")) {
       this.intercept(key);
       if (this.modals.hasConfirm()) this.modals.cancelConfirm();
-      else if (this.managerPopup.isOpen()) this.managerPopup.close();
-      else if (this.modals.hasInputModal()) this.modals.cancelInput();
       else if (this.modals.hasSelect()) this.modals.cancelSelect();
+      else if (this.modals.hasInputModal()) this.modals.cancelInput();
+      else if (this.managerPopup.isOpen()) this.managerPopup.close();
+      else if (this.managerPopup.isBlockingInput()) return;
       else if (this.status.busy) this.options.abort();
       else if (!this.textarea?.plainText) this.stop();
       else {
@@ -540,8 +587,16 @@ export class TuiApp {
       this.modals.handleSelectKey(key);
       return;
     }
-    if (this.managerPopup.isOpen()) {
-      this.managerPopup.handleKey(key);
+    if (this.modals.hasInputModal()) {
+      this.modals.handleInputKey(key);
+      return;
+    }
+    if (this.managerPopup.isBlockingInput()) {
+      if (this.managerPopup.isOpen()) {
+        this.managerPopup.handleKey(key);
+      } else {
+        this.intercept(key);
+      }
       return;
     }
     if (bindings.matches(key, "copy")) {
@@ -553,6 +608,23 @@ export class TuiApp {
       this.intercept(key);
       void this.clipboardController.pasteIntoTextarea(this.textarea);
       return;
+    }
+    if (this.completion.isVisible() && !key.ctrl && !key.meta && !key.option && !key.super) {
+      if (key.name === "up") {
+        this.intercept(key);
+        this.completion.moveUp();
+        return;
+      }
+      if (key.name === "down") {
+        this.intercept(key);
+        this.completion.moveDown();
+        return;
+      }
+      if (key.name === "escape") {
+        this.intercept(key);
+        this.completion.hide();
+        return;
+      }
     }
     if (bindings.matches(key, "cancel")) {
       this.intercept(key);
@@ -583,23 +655,6 @@ export class TuiApp {
       this.setVerbose(!this.isVerbose());
       return;
     }
-    if (this.completion.isVisible()) {
-      if (key.name === "up") {
-        this.intercept(key);
-        this.completion.moveUp();
-        return;
-      }
-      if (key.name === "down") {
-        this.intercept(key);
-        this.completion.moveDown();
-        return;
-      }
-      if (key.name === "escape") {
-        this.intercept(key);
-        this.completion.hide();
-        return;
-      }
-    }
     if (bindings.matches(key, "complete")) {
       if (this.completion.isVisible()) {
         this.intercept(key);
@@ -608,18 +663,26 @@ export class TuiApp {
       return;
     }
     if (bindings.matches(key, "historyPrev")) {
-      if (this.history.length > 0 && this.historyIndex < this.history.length - 1) {
+      if (
+        (this.browsingHistory || this.isCursorOnFirstLine()) &&
+        this.history.length > 0 &&
+        this.historyIndex < this.history.length - 1
+      ) {
         this.intercept(key);
         if (this.historyIndex === -1) this.historyDraft = this.textarea?.plainText ?? "";
         this.historyIndex += 1;
+        this.browsingHistory = true;
         this.textarea?.setText(this.history[this.history.length - 1 - this.historyIndex] ?? "");
         return;
       }
+      if (!this.browsingHistory) this.browsingHistory = false;
+      return;
     }
     if (bindings.matches(key, "historyNext")) {
-      if (this.historyIndex >= 0) {
+      if (this.historyIndex >= 0 && (this.browsingHistory || this.isCursorOnLastLine())) {
         this.intercept(key);
         this.historyIndex -= 1;
+        this.browsingHistory = this.historyIndex >= 0;
         this.textarea?.setText(
           this.historyIndex === -1
             ? this.historyDraft
@@ -627,7 +690,10 @@ export class TuiApp {
         );
         return;
       }
+      if (this.historyIndex < 0) this.browsingHistory = false;
+      return;
     }
+    this.browsingHistory = false;
     if (bindings.matches(key, "newline")) {
       this.intercept(key);
       this.textarea?.newLine();
@@ -635,7 +701,7 @@ export class TuiApp {
     }
     if (bindings.matches(key, "followUp")) {
       this.intercept(key);
-      this.onTextareaSubmit();
+      this.submitEditor(true);
       return;
     }
     if (bindings.matches(key, "submit")) {
@@ -644,14 +710,14 @@ export class TuiApp {
         const typed = this.textarea?.plainText.trim() ?? "";
         if (this.completion.isExactMatch(typed)) {
           this.completion.hide();
-          this.submitEditor();
+          this.submitEditor(false);
         } else {
           this.acceptCompletion();
         }
         return;
       }
       this.intercept(key);
-      this.submitEditor();
+      this.submitEditor(false);
     }
   };
 
@@ -663,29 +729,23 @@ export class TuiApp {
     this.completion.hide();
   }
 
-  private onTextareaSubmit(): void {
-    const text = this.textarea?.plainText.trim() ?? "";
-    if (!text) return;
-    if (this.status.busy && this.options.followUp) {
-      const images = this.clipboardController.takePendingImages();
-      this.options.followUp(text, ...(images.length ? [images] : []));
-      this.textarea?.setText("");
-      return;
-    }
-    this.submitEditor();
+  private isSlashCommand(text: string): boolean {
+    // Command names never contain "/"; anything else (e.g. an absolute
+    // file path like /var/folders/.../paste.png) is a regular message.
+    const commandToken = text.split(/\s/, 1)[0] ?? "";
+    return text.startsWith("/") && !commandToken.slice(1).includes("/");
   }
 
-  private submitEditor(): void {
+  private submitEditor(asFollowUp = false): void {
     this.completion.hide();
     const text = this.textarea?.plainText.trim() ?? "";
     if (!text) return;
     this.textarea?.setText("");
     this.historyIndex = -1;
+    this.browsingHistory = false;
     this.historyDraft = "";
-    // Command names never contain "/"; anything else (e.g. an absolute
-    // file path like /var/folders/.../paste.png) is a regular message.
-    const commandToken = text.split(" ", 1)[0] ?? "";
-    if (text.startsWith("/") && !commandToken.slice(1).includes("/")) {
+    if (this.isSlashCommand(text)) {
+      this.clipboardController.clearPendingImages();
       this.runCommand(text);
       return;
     }
@@ -696,6 +756,25 @@ export class TuiApp {
       text,
     });
     const images = this.clipboardController.takePendingImages();
+    if (asFollowUp && this.status.busy && this.options.followUp) {
+      const prevQueue = this.status.queue;
+      this.status = { ...this.status, queue: prevQueue + 1 };
+      this.updateFooter();
+      try {
+        void Promise.resolve(
+          this.options.followUp(text, ...(images.length ? [images] : [])),
+        ).catch((error: unknown) => {
+          this.notify(error instanceof Error ? error.message : String(error), "error");
+        });
+      } catch (error: unknown) {
+        if (this.status.queue === prevQueue + 1) {
+          this.status = { ...this.status, queue: prevQueue };
+          this.updateFooter();
+        }
+        this.notify(error instanceof Error ? error.message : String(error), "error");
+      }
+      return;
+    }
     void this.options.submit(text, ...(images.length ? [images] : [])).catch((error: unknown) => {
       this.notify(error instanceof Error ? error.message : String(error), "error");
     });
@@ -726,7 +805,10 @@ export class TuiApp {
   private footerLeftContent(): string {
     const inputTitle = this.modals.inputModalTitle();
     if (inputTitle !== undefined) return `${this.symbol("search")} ${inputTitle}`;
-    if (this.managerPopup.isOpen()) return `${this.symbol("skills")} managing skills`;
+    const managerTitle = this.managerPopup.activeTitle();
+    if (managerTitle !== undefined) {
+      return `${this.symbol("skills")} managing ${managerTitle.toLowerCase()}`;
+    }
     const usage = this.status.context
       ? `${this.symbol("context")} ${this.status.context}`
       : this.status.tokens
@@ -755,9 +837,8 @@ export class TuiApp {
   private footerRightContent(): string {
     const bindings = this.options.keybindings;
     if (this.modals.hasInputModal()) return "enter confirm · esc cancel";
-    if (this.managerPopup.isOpen()) {
-      return "type filter · ↑↓ move · space cycle · enter/esc close";
-    }
+    const managerHint = this.managerPopup.footerHint();
+    if (managerHint !== undefined) return managerHint;
     if (this.modals.hasConfirm()) {
       return `${bindings.get("modalAllow")[0]} allow · ${bindings.get("modalSession")[0]} session · ${bindings.get("modalDeny")[0]} deny`;
     }

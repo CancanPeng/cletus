@@ -56,21 +56,64 @@ export type KeyLike = {
 };
 
 const MODIFIERS = ["ctrl", "alt", "shift", "super"] as const;
+type Modifier = (typeof MODIFIERS)[number];
 
-function canonical(name: string, mods: ReadonlySet<string>): string {
-  const key = ALIASES[name] ?? name;
+const MODIFIER_ALIASES: Record<string, Modifier> = {
+  ctrl: "ctrl",
+  control: "ctrl",
+  alt: "alt",
+  meta: "alt",
+  option: "alt",
+  shift: "shift",
+  super: "super",
+  cmd: "super",
+  command: "super",
+};
+
+function canonical(name: string, mods: ReadonlySet<Modifier>): string {
+  const key = Object.hasOwn(ALIASES, name) ? ALIASES[name]! : name;
   const prefix = MODIFIERS.filter((mod) => mods.has(mod)).map((mod) => `${mod}+`).join("");
   return `${prefix}${key}`;
 }
 
+function parseBinding(binding: string): { name: string; rawMods: string[] } | undefined {
+  const trimmed = binding.trim().toLowerCase().replace(/\s+/g, "");
+  if (!trimmed) return undefined;
+  if (trimmed === "+") return { name: "+", rawMods: [] };
+  let name: string;
+  let modPart: string;
+  if (trimmed.endsWith("++")) {
+    name = "+";
+    modPart = trimmed.slice(0, -2);
+  } else {
+    const lastPlus = trimmed.lastIndexOf("+");
+    if (lastPlus < 0) {
+      return { name: trimmed, rawMods: [] };
+    }
+    name = trimmed.slice(lastPlus + 1);
+    modPart = trimmed.slice(0, lastPlus);
+  }
+  if (!name) return undefined;
+  const rawMods = modPart ? modPart.split("+").filter(Boolean) : [];
+  return { name, rawMods };
+}
+
 function normalize(binding: string): string {
-  const parts = binding.trim().toLowerCase().replace(/\s+/g, "").split("+").filter(Boolean);
-  const name = parts.pop() ?? "";
-  return canonical(name, new Set(parts));
+  const parsed = parseBinding(binding);
+  if (!parsed) return "";
+  const mods = new Set<Modifier>();
+  for (const rawMod of parsed.rawMods) {
+    if (!Object.hasOwn(MODIFIER_ALIASES, rawMod)) {
+      process.stderr.write(`Warning: unknown keybinding modifier ${rawMod} in ${binding}\n`);
+      return "";
+    }
+    mods.add(MODIFIER_ALIASES[rawMod]!);
+  }
+  return canonical(parsed.name, mods);
 }
 
 function keyId(key: KeyLike): string {
-  const mods = new Set<string>();
+  const mods = new Set<Modifier>();
   if (key.ctrl) mods.add("ctrl");
   if (key.meta || key.option) mods.add("alt");
   // Shift alone on a single letter is just the capital form (modal y/n);
@@ -94,9 +137,13 @@ export class KeybindingsManager {
         continue;
       }
       const action = rawAction as Action;
-      const list = (Array.isArray(value) ? value : [value])
-        .map(normalize)
-        .filter((key) => key.length > 0);
+      const list = [
+        ...new Set(
+          (Array.isArray(value) ? value : [value])
+            .map(normalize)
+            .filter((key) => key.length > 0),
+        ),
+      ];
       if (list.length === 0) {
         process.stderr.write(`Warning: empty keybinding for ${rawAction}\n`);
         continue;
@@ -129,7 +176,7 @@ export class KeybindingsManager {
   conflicts(): Array<{ key: string; actions: Action[] }> {
     const byKey = new Map<string, Action[]>();
     for (const [action, keys] of this.bindings) {
-      for (const key of keys) {
+      for (const key of new Set(keys)) {
         const actions = byKey.get(key) ?? [];
         actions.push(action);
         byKey.set(key, actions);

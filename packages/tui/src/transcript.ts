@@ -25,6 +25,7 @@ type BlockView =
       separator: TextRenderable;
       preview: TextRenderable;
       output: TextRenderable;
+      outputPopulated: boolean;
     }
   | { kind: "notice"; box: BoxRenderable; text: TextRenderable }
   | { kind: "progress"; box: BoxRenderable; title: TextRenderable; bar: TextRenderable };
@@ -106,6 +107,8 @@ export class TranscriptController {
   private readonly blocks = new Map<string, TranscriptBlock>();
   private readonly order: string[] = [];
   private readonly views = new Map<string, BlockView>();
+  private readonly runningTools = new Set<string>();
+  private readonly runningProgress = new Set<string>();
 
   constructor(theme: Theme, showThinking: boolean) {
     this.theme = theme;
@@ -136,7 +139,9 @@ export class TranscriptController {
     // still selects and scrolls, it just never becomes the focused renderable.
     this.scrollbox.focusable = false;
     root.add(this.scrollbox);
-    this.rebuildBlocks();
+    this.rebuildBlocks(true);
+    this.updateToolTickerState();
+    this.updateProgressTickerState();
     return this.scrollbox;
   }
 
@@ -177,10 +182,11 @@ export class TranscriptController {
     }
     this.blocks.set(stored.id, stored);
     this.order.push(stored.id);
+    this.syncRunningSets(stored.id, stored);
     const follow = stored.kind === "user" || this.isAtBottom();
     this.addView(stored, follow);
-    this.updateToolTickerState();
-    this.updateProgressTickerState();
+    if (stored.kind === "tool") this.updateToolTickerState();
+    else if (stored.kind === "progress") this.updateProgressTickerState();
   }
 
   updateBlock(id: string, patch: Partial<TranscriptBlock>): void {
@@ -190,8 +196,20 @@ export class TranscriptController {
     if (next.kind === "tool" && this.verbose) next.expanded = true;
     this.blocks.set(id, next);
     this.updateView(next);
-    this.updateToolTickerState();
-    this.updateProgressTickerState();
+    if (
+      current.kind === "tool" ||
+      next.kind === "tool" ||
+      current.kind === "progress" ||
+      next.kind === "progress"
+    ) {
+      this.syncRunningSets(id, next);
+      if (current.kind === "tool" || next.kind === "tool") {
+        this.updateToolTickerState();
+      }
+      if (current.kind === "progress" || next.kind === "progress") {
+        this.updateProgressTickerState();
+      }
+    }
   }
 
   clear(): void {
@@ -199,6 +217,8 @@ export class TranscriptController {
     this.views.clear();
     this.blocks.clear();
     this.order.length = 0;
+    this.runningTools.clear();
+    this.runningProgress.clear();
     this.scrollbox?.scrollTo(0);
     this.updateToolTickerState();
     this.updateProgressTickerState();
@@ -235,9 +255,20 @@ export class TranscriptController {
     this.syntaxStyle?.destroy();
     this.syntaxStyle = createSyntaxStyle(this.renderer, theme);
     if (this.scrollbox) {
+      const wasAtBottom = this.isAtBottom();
+      const savedScrollTop = this.scrollbox.scrollTop;
+      this.scrollbox.scrollbarOptions = {
+        trackOptions: {
+          foregroundColor: theme.colors.border,
+          backgroundColor: theme.background,
+        },
+      };
       for (const view of this.views.values()) view.box.destroyRecursively();
       this.views.clear();
-      this.rebuildBlocks();
+      this.rebuildBlocks(wasAtBottom);
+      if (!wasAtBottom) {
+        this.scrollbox.scrollTo(savedScrollTop);
+      }
     }
   }
 
@@ -317,15 +348,21 @@ export class TranscriptController {
     return `${chevron} ${icon} ${block.name}${elapsed ? ` · ${elapsed}` : ""}`;
   }
 
-  private updateToolTickerState(): void {
-    let running = false;
-    for (const block of this.blocks.values()) {
-      if (block.kind === "tool" && this.toolStatus(block) === "running") {
-        running = true;
-        break;
-      }
+  private syncRunningSets(id: string, block: TranscriptBlock | undefined): void {
+    if (block?.kind === "tool" && this.toolStatus(block) === "running") {
+      this.runningTools.add(id);
+    } else {
+      this.runningTools.delete(id);
     }
-    if (!running) {
+    if (block?.kind === "progress" && this.progressStatus(block) === "running") {
+      this.runningProgress.add(id);
+    } else {
+      this.runningProgress.delete(id);
+    }
+  }
+
+  private updateToolTickerState(): void {
+    if (this.runningTools.size === 0 || !this.renderer) {
       clearInterval(this.toolTicker);
       this.toolTicker = undefined;
       return;
@@ -333,8 +370,9 @@ export class TranscriptController {
     if (this.toolTicker) return;
     this.toolTicker = setInterval(() => {
       this.toolSpinner = (this.toolSpinner + 1) % this.theme.spinner.length;
-      for (const [id, block] of this.blocks) {
-        if (block.kind !== "tool" || this.toolStatus(block) !== "running") continue;
+      for (const id of this.runningTools) {
+        const block = this.blocks.get(id);
+        if (!block || block.kind !== "tool" || this.toolStatus(block) !== "running") continue;
         const view = this.views.get(id);
         if (view?.kind === "tool") {
           view.title.content = this.toolTitle(block);
@@ -367,14 +405,7 @@ export class TranscriptController {
   }
 
   private updateProgressTickerState(): void {
-    let running = false;
-    for (const block of this.blocks.values()) {
-      if (block.kind === "progress" && this.progressStatus(block) === "running") {
-        running = true;
-        break;
-      }
-    }
-    if (!running) {
+    if (this.runningProgress.size === 0 || !this.renderer) {
       clearInterval(this.progressTicker);
       this.progressTicker = undefined;
       return;
@@ -383,8 +414,9 @@ export class TranscriptController {
     this.progressTicker = setInterval(() => {
       this.progressPhase += 1;
       this.toolSpinner = (this.toolSpinner + 1) % this.theme.spinner.length;
-      for (const [id, block] of this.blocks) {
-        if (block.kind !== "progress" || this.progressStatus(block) !== "running") continue;
+      for (const id of this.runningProgress) {
+        const block = this.blocks.get(id);
+        if (!block || block.kind !== "progress" || this.progressStatus(block) !== "running") continue;
         const view = this.views.get(id);
         if (view?.kind === "progress") {
           view.title.content = this.progressTitle(block);
@@ -455,7 +487,9 @@ export class TranscriptController {
         width: "100%",
       });
       const preview = new TextRenderable(this.renderer!, {
-        content: toolPreview(block.output, block.isError, this.symbol("preview")),
+        content: block.expanded
+          ? ""
+          : toolPreview(block.output, block.isError, this.symbol("preview")),
         fg: block.isError ? this.color("error") : this.color("muted"),
         wrapMode: "none",
         truncate: true,
@@ -463,7 +497,7 @@ export class TranscriptController {
         visible: !block.expanded,
       });
       const output = new TextRenderable(this.renderer!, {
-        content: block.output,
+        content: block.expanded ? block.output : "",
         fg: block.isError ? this.color("error") : this.color("fg"),
         wrapMode: "word",
         width: "100%",
@@ -474,7 +508,16 @@ export class TranscriptController {
       box.add(separator);
       box.add(preview);
       box.add(output);
-      return { kind: "tool", box, title, args, separator, preview, output };
+      return {
+        kind: "tool",
+        box,
+        title,
+        args,
+        separator,
+        preview,
+        output,
+        outputPopulated: block.expanded && block.output.length > 0,
+      };
     }
     if (block.kind === "progress") {
       const status = this.progressStatus(block);
@@ -532,10 +575,18 @@ export class TranscriptController {
       view.args.content = block.argsSummary;
       view.args.fg = this.color("tool");
       view.separator.fg = this.color("border");
-      view.preview.content = toolPreview(block.output, block.isError, this.symbol("preview"));
+      view.preview.content = block.expanded
+        ? ""
+        : toolPreview(block.output, block.isError, this.symbol("preview"));
       view.preview.fg = block.isError ? this.color("error") : this.color("muted");
       view.preview.visible = !block.expanded;
-      if (block.expanded) view.output.content = block.output;
+      if (block.expanded) {
+        view.output.content = block.output;
+        view.outputPopulated = block.output.length > 0;
+      } else if (view.outputPopulated) {
+        view.output.content = "";
+        view.outputPopulated = false;
+      }
       view.output.fg = block.isError ? this.color("error") : this.color("fg");
       view.output.visible = block.expanded;
     } else if (view.kind === "progress" && block.kind === "progress") {
@@ -555,9 +606,8 @@ export class TranscriptController {
     if (follow) this.scrollbox?.scrollTo(Infinity);
   }
 
-  private rebuildBlocks(): void {
+  private rebuildBlocks(follow = this.isAtBottom()): void {
     if (!this.scrollbox) return;
-    const follow = this.isAtBottom();
     for (const id of this.order) {
       const block = this.blocks.get(id);
       if (!block) continue;
