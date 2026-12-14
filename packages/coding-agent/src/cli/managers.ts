@@ -3,12 +3,7 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ManagedItem, SlashCommand, TuiApp as TuiAppType } from "@cletus/tui";
 import { agentTemplate, resolveEditorCommand, validateAgentName } from "../agents-manager.js";
-import {
-  configPath,
-  writeJsonAtomic,
-  type CletusConfig,
-  type SkillVisibility,
-} from "../config.js";
+import type { CletusConfig, SkillVisibility } from "../config.js";
 import type { AgentDefinition, LoadedResources, ResourceLoader } from "../resources/index.js";
 import {
   installRegistrySkill,
@@ -16,6 +11,7 @@ import {
   type RegistrySkill,
 } from "../resources/skills-registry.js";
 import type { AgentSession } from "../session/session.js";
+import { patchConfigFile } from "./helpers.js";
 
 export type ManagerCommandContext = {
   home: string;
@@ -24,9 +20,27 @@ export type ManagerCommandContext = {
   getApp: () => TuiAppType | undefined;
   getSession: () => AgentSession | undefined;
   syncSkillCommands: () => void;
+  isBusy?: () => boolean;
+  deferAgentReload?: () => void;
+  runExternalEdit?: (edit: () => Promise<void>) => Promise<void>;
+  editorResolver?: (env: NodeJS.ProcessEnv) => string | undefined;
 };
 
+function defaultResolveEditor(env: NodeJS.ProcessEnv): string | undefined {
+  return resolveEditorCommand(env, (cmd) => {
+    try {
+      execFileSync("which", [cmd], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 export function createSkillsCommand(ctx: ManagerCommandContext): SlashCommand {
+  const isBusy = (): boolean =>
+    ctx.isBusy ? ctx.isBusy() : ctx.getSession()?.agent.state.isStreaming === true;
+
   return {
     name: "skills",
     description: "Manage skills",
@@ -34,7 +48,7 @@ export function createSkillsCommand(ctx: ManagerCommandContext): SlashCommand {
       const app = ctx.getApp();
       const session = ctx.getSession();
       if (!session) return;
-      if (session.agent.state.isStreaming) {
+      if (isBusy()) {
         app?.notify("Cannot manage skills while running", "warn");
         return;
       }
@@ -57,6 +71,8 @@ export function createSkillsCommand(ctx: ManagerCommandContext): SlashCommand {
         if (approved !== "allow" && approved !== "session") return;
         app?.notify(`Installing ${entry.source}/${entry.skillId}…`);
         await installRegistrySkill(entry);
+        ctx.resources.reload();
+        await ctx.resources.load();
         ctx.syncSkillCommands();
         app?.notify(`Installed ${entry.name}`);
       };
@@ -89,7 +105,9 @@ export function createSkillsCommand(ctx: ManagerCommandContext): SlashCommand {
               const visibility: SkillVisibility =
                 state === "user-only" ? "user-invocable-only" : (state as SkillVisibility);
               ctx.config.skillOverrides[name] = visibility;
-              await writeJsonAtomic(configPath(ctx.home), ctx.config);
+              await patchConfigFile(ctx.home, (disk) => {
+                disk.skillOverrides[name] = visibility;
+              });
               ctx.resources.setSkillOverrides(ctx.config.skillOverrides);
             },
           },
@@ -131,6 +149,11 @@ export function createSkillsCommand(ctx: ManagerCommandContext): SlashCommand {
 }
 
 export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
+  const isBusy = (): boolean =>
+    ctx.isBusy ? ctx.isBusy() : ctx.getSession()?.agent.state.isStreaming === true;
+  const runEdit = ctx.runExternalEdit ?? ((edit: () => Promise<void>) => edit());
+  const resolveEditor = ctx.editorResolver ?? defaultResolveEditor;
+
   return {
     name: "agents",
     description: "Manage subagent definitions",
@@ -138,7 +161,7 @@ export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
       const app = ctx.getApp();
       const session = ctx.getSession();
       if (!session) return;
-      if (session.agent.state.isStreaming) {
+      if (isBusy()) {
         app?.notify("Cannot manage agents while running", "warn");
         return;
       }
@@ -154,26 +177,48 @@ export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
         ctx.resources.reload();
         return toItems((await ctx.resources.load()).agents);
       };
-      const reloadAgents = async (): Promise<void> => {
-        await ctx.getSession()?.reloadAgents();
-        app?.notify("Agents reloaded");
-      };
-      const editPath = async (path: string): Promise<void> => {
-        const editor = resolveEditorCommand(process.env, (cmd) => {
-          try {
-            execFileSync("which", [cmd], { stdio: "ignore" });
-            return true;
-          } catch {
-            return false;
+
+      let edited = false;
+      let pendingEdit: Promise<void> | undefined;
+
+      const safeReloadAgents = async (): Promise<void> => {
+        const currentSession = ctx.getSession();
+        if (!currentSession) return;
+        if (isBusy()) {
+          ctx.deferAgentReload?.();
+          app?.notify(
+            "Agent is running — agents will reload when the current turn finishes",
+            "warn",
+          );
+          return;
+        }
+        try {
+          await currentSession.reloadAgents();
+          if (edited) app?.notify("Agents reloaded");
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/cannot reload while running/i.test(message)) {
+            ctx.deferAgentReload?.();
+            app?.notify(
+              "Agent is running — agents will reload when the current turn finishes",
+              "warn",
+            );
+            return;
           }
-        });
+          app?.notify(message, "error");
+        }
+      };
+
+      const editPath = async (path: string): Promise<void> => {
+        const editor = resolveEditor(process.env);
         if (!editor || !app) {
           app?.notify(`No editor found. Edit manually: ${path}`, "warn");
           return;
         }
-        await app.editFile(path, editor);
-        await reloadAgents();
+        await runEdit(() => app.editFile(path, editor));
+        edited = true;
       };
+
       const openAgent = async (id: string): Promise<void> => {
         const def = (await ctx.resources.load()).agents.find((a) => a.name === id);
         if (!def) return;
@@ -181,20 +226,25 @@ export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
           await editPath(def.path);
           return;
         }
-        // Builtin: create a same-name override in the user dir (never
-        // clobber an existing file — edit that instead).
-        app?.notify(
-          `Built-in agents cannot be edited directly — creating an override at ~/.cletus/agents/${def.name}.md`,
-        );
+        // Builtin: create a same-name override in the configured home dir
+        // (never clobber an existing file — edit that instead).
         const path = join(agentsDir, `${def.name}.md`);
+        let existed = true;
         try {
           await access(path);
         } catch {
+          existed = false;
           await mkdir(agentsDir, { recursive: true });
           await writeFile(path, agentTemplate(def), "utf8");
         }
+        app?.notify(
+          existed
+            ? `Editing existing override at ${path}`
+            : `Built-in agents cannot be edited directly — creating an override at ${path}`,
+        );
         await editPath(path);
       };
+
       const createAgent = async (value: string): Promise<void> => {
         const name = value.trim();
         if (!validateAgentName(name)) {
@@ -220,6 +270,19 @@ export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
         await writeFile(path, agentTemplate({ name }), "utf8");
         await editPath(path);
       };
+
+      // Return the edit promise from onOpen/onSubmit so manageTabs() can await
+      // it before restoring editor focus, AND record it in pendingEdit so
+      // safeReloadAgents() always waits for the editor even if manageTabs()
+      // resolves early.
+      const trackEdit = (task: () => Promise<void>): Promise<void> => {
+        const promise = task().catch((error: unknown) => {
+          app?.notify(error instanceof Error ? error.message : String(error), "error");
+        });
+        pendingEdit = promise;
+        return promise;
+      };
+
       try {
         await app?.manageTabs("Agents", [
           {
@@ -229,15 +292,14 @@ export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
             items: toItems((await ctx.resources.load()).agents),
             refresh: loadItems,
             onCycle: async (name, state) => {
-              ctx.config.agentOverrides[name] = state === "off" ? "off" : "on";
-              await writeJsonAtomic(configPath(ctx.home), ctx.config);
+              const next: "on" | "off" = state === "off" ? "off" : "on";
+              ctx.config.agentOverrides[name] = next;
+              await patchConfigFile(ctx.home, (disk) => {
+                disk.agentOverrides[name] = next;
+              });
               ctx.getSession()?.refreshTools();
             },
-            onOpen: (item) => {
-              void openAgent(item.id).catch((error: unknown) => {
-                app?.notify(error instanceof Error ? error.message : String(error), "error");
-              });
-            },
+            onOpen: (item) => trackEdit(() => openAgent(item.id)),
           },
           {
             kind: "prompt",
@@ -245,13 +307,15 @@ export function createAgentsCommand(ctx: ManagerCommandContext): SlashCommand {
             title: "New",
             placeholder: "agent name (letters, digits, - _)",
             closeOnSubmit: true,
-            onSubmit: createAgent,
+            onSubmit: (value) => trackEdit(() => createAgent(value)),
           },
         ]);
       } catch (error) {
         app?.notify(error instanceof Error ? error.message : String(error), "error");
       }
-      await ctx.getSession()?.reloadAgents();
+
+      if (pendingEdit) await pendingEdit;
+      await safeReloadAgents();
     },
   };
 }

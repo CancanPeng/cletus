@@ -1,7 +1,6 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning --experimental-ffi
 import { resolve } from "node:path";
 import {
-  ConfigError,
   authPath,
   cletusHome,
   loadAuth,
@@ -12,15 +11,17 @@ import { importPi } from "./config/import-pi.js";
 import { ExtensionHost } from "./extensions/host.js";
 import { McpManager } from "./mcp/manager.js";
 import { ResourceLoader } from "./resources/index.js";
-import { SessionManager } from "./session/manager.js";
 import {
   BUILTIN_COMMANDS,
   BUILTIN_TOOLS,
   VERSION,
+  exitCodeForError,
   helpText,
   parseCliArgs,
+  parseMaxTurns,
+  validateExecutionMode,
 } from "./cli/args.js";
-import { askYesNo } from "./cli/helpers.js";
+import { askYesNo, resolveInitialSession } from "./cli/helpers.js";
 import { runPrint } from "./cli/print.js";
 import { runSubcommand } from "./cli/subcommands.js";
 import { decideTrust } from "./cli/trust.js";
@@ -41,13 +42,23 @@ async function main(): Promise<number> {
     return 0;
   }
 
+  // Validate CLI overrides and prompt/TTY preconditions BEFORE creating any
+  // session file or loading project resources.
+  const maxTurnsOverride = parseMaxTurns(parsed.maxTurns);
+  const mode = validateExecutionMode({
+    print: parsed.print,
+    json: parsed.json,
+    prompt: parsed.prompt,
+    stdinIsTTY: Boolean(process.stdin.isTTY),
+    stdoutIsTTY: Boolean(process.stdout.isTTY),
+  });
+  const interactive = mode === "tui";
+  const prompt = parsed.prompt;
+
   const cwd = resolve(parsed.cwd ?? process.cwd());
   const home = cletusHome();
   let config = await loadConfig(home);
   let auth = await loadAuth(authPath(home));
-  const interactive =
-    Boolean(process.stdin.isTTY && process.stdout.isTTY) && !parsed.print && !parsed.json;
-  const prompt = parsed.prompt;
 
   if (config.models.length === 0) {
     if (interactive) {
@@ -63,14 +74,6 @@ async function main(): Promise<number> {
       process.stderr.write("No models configured. Run: cletus import-pi\n");
       return 2;
     }
-  }
-
-  if (parsed.maxTurns !== undefined) {
-    const turns = Number(parsed.maxTurns);
-    if (!Number.isFinite(turns) || turns < 1) {
-      throw new ConfigError("--max-turns must be a positive number");
-    }
-    config.maxTurns = Math.floor(turns);
   }
 
   const model = resolveModel(config, auth, parsed.model);
@@ -89,28 +92,20 @@ async function main(): Promise<number> {
   if (!parsed.noExtensions) await extensions.load();
   const mcp = await McpManager.create(cwd, home, { trustProject });
 
-  let manager: SessionManager;
-  if (parsed.resume) {
-    const found = await SessionManager.find(cwd, parsed.resume, { home });
-    if (!found) throw new ConfigError(`Session not found: ${parsed.resume}`);
-    manager = found;
-  } else if (parsed.continue) {
-    const infos = await SessionManager.list(cwd, { home });
-    const latest = infos[0];
-    if (!latest) throw new ConfigError("No sessions to continue");
-    manager = await SessionManager.open(latest.filePath);
-  } else {
-    manager = await SessionManager.create(cwd, { home });
-  }
-
   try {
-    if (parsed.json || parsed.print || (!process.stdout.isTTY && prompt)) {
-      if (!prompt) throw new ConfigError("No prompt and stdin is not a TTY");
-      await mcp.start();
+    const manager = await resolveInitialSession({
+      cwd,
+      home,
+      resume: parsed.resume,
+      continue: parsed.continue,
+    });
+
+    if (mode === "print") {
       return await runPrint({
         cwd,
         home,
         config,
+        ...(maxTurnsOverride !== undefined ? { maxTurnsOverride } : {}),
         auth,
         model,
         manager,
@@ -122,11 +117,11 @@ async function main(): Promise<number> {
         yolo: parsed.yolo,
       });
     }
-    if (!interactive) throw new ConfigError("No prompt and stdin is not a TTY");
     return await runTui({
       cwd,
       home,
       config,
+      ...(maxTurnsOverride !== undefined ? { maxTurnsOverride } : {}),
       auth,
       model,
       manager,
@@ -134,10 +129,10 @@ async function main(): Promise<number> {
       mcp,
       extensions,
       yolo: parsed.yolo,
+      ...(prompt ? { initialPrompt: prompt } : {}),
     });
   } finally {
-    await mcp.dispose();
-    await extensions.dispose();
+    await Promise.allSettled([mcp.dispose(), extensions.dispose()]);
   }
 }
 
@@ -149,5 +144,5 @@ main()
     process.stderr.write(
       `${error instanceof Error ? error.message : String(error)}\n`,
     );
-    process.exitCode = error instanceof ConfigError ? 2 : 1;
+    process.exitCode = exitCodeForError(error);
   });

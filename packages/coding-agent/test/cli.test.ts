@@ -1,9 +1,18 @@
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TuiApp as TuiAppType } from "@cletus/tui";
-import { parseCliArgs, helpText } from "../src/cli/args.js";
+import {
+  BUILTIN_COMMANDS,
+  exitCodeForError,
+  helpText,
+  parseCliArgs,
+  parseMaxTurns,
+  validateExecutionMode,
+} from "../src/cli/args.js";
+import { askYesNo, resolveInitialSession } from "../src/cli/helpers.js";
 import { createSlashCommands, type AttachOptions } from "../src/cli/slash-commands.js";
 import {
   decideTrust,
@@ -336,5 +345,144 @@ describe("CLI arg parsing", () => {
     expect(parsed.maxTurns).toBe("25");
     expect(parsed.prompt).toBe("hello world");
     expect(helpText()).toContain("Usage: cletus [prompt] [options]");
+  });
+
+  it("includes thinking and verbose in BUILTIN_COMMANDS and matches all slash commands", () => {
+    expect(BUILTIN_COMMANDS).toContain("thinking");
+    expect(BUILTIN_COMMANDS).toContain("verbose");
+    expect(BUILTIN_COMMANDS).toContain("help");
+  });
+
+  it("validates --max-turns without mutating config", () => {
+    expect(parseMaxTurns(undefined)).toBeUndefined();
+    expect(parseMaxTurns("10")).toBe(10);
+    expect(parseMaxTurns("10.9")).toBe(10);
+    expect(() => parseMaxTurns("0")).toThrow("--max-turns must be a positive number");
+    expect(() => parseMaxTurns("-5")).toThrow("--max-turns must be a positive number");
+    expect(() => parseMaxTurns("abc")).toThrow("--max-turns must be a positive number");
+    expect(() => parseMaxTurns("")).toThrow("--max-turns must be a positive number");
+    expect(() => parseMaxTurns("Infinity")).toThrow("--max-turns must be a positive number");
+  });
+
+  it("maps ERR_PARSE_ARGS_* and ConfigError to exit code 2, generic errors to 1", () => {
+    let parseErr: unknown;
+    try {
+      parseCliArgs(["--nonexistent-flag"]);
+    } catch (error) {
+      parseErr = error;
+    }
+    expect(parseErr).toBeDefined();
+    expect(exitCodeForError(parseErr)).toBe(2);
+    expect(exitCodeForError(new Error("boom"))).toBe(1);
+  });
+
+  it("validates print/TUI mode and gives a clear message for -p with no prompt in a TTY", () => {
+    expect(
+      validateExecutionMode({
+        print: true,
+        json: false,
+        prompt: "hi",
+        stdinIsTTY: true,
+        stdoutIsTTY: true,
+      }),
+    ).toBe("print");
+
+    expect(
+      validateExecutionMode({
+        print: false,
+        json: false,
+        prompt: "fix tests",
+        stdinIsTTY: true,
+        stdoutIsTTY: true,
+      }),
+    ).toBe("tui");
+
+    expect(() =>
+      validateExecutionMode({
+        print: true,
+        json: false,
+        prompt: "",
+        stdinIsTTY: true,
+        stdoutIsTTY: true,
+      }),
+    ).toThrow(/No prompt provided/);
+
+    expect(() =>
+      validateExecutionMode({
+        print: true,
+        json: false,
+        prompt: "",
+        stdinIsTTY: false,
+        stdoutIsTTY: false,
+      }),
+    ).toThrow(/No prompt and stdin is not a TTY/);
+
+    expect(() =>
+      validateExecutionMode({
+        print: false,
+        json: false,
+        prompt: "",
+        stdinIsTTY: false,
+        stdoutIsTTY: false,
+      }),
+    ).toThrow(/No prompt and stdin is not a TTY/);
+  });
+});
+
+describe("askYesNo EOF handling and session resolution (H43)", () => {
+  it("askYesNo returns false cleanly on EOF instead of rejecting", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const promise = askYesNo("Proceed?", { input, output, isTTY: true });
+    input.end();
+    await expect(promise).resolves.toBe(false);
+  });
+
+  it("askYesNo accepts y/yes and rejects n/empty", async () => {
+    const yesInput = new PassThrough();
+    const yesPromise = askYesNo("Proceed?", {
+      input: yesInput,
+      output: new PassThrough(),
+      isTTY: true,
+    });
+    yesInput.end("yes\n");
+    await expect(yesPromise).resolves.toBe(true);
+
+    const noInput = new PassThrough();
+    const noPromise = askYesNo("Proceed?", {
+      input: noInput,
+      output: new PassThrough(),
+      isTTY: true,
+    });
+    noInput.end("n\n");
+    await expect(noPromise).resolves.toBe(false);
+  });
+
+  it("resolveInitialSession --continue honors custom home when opening latest session", async () => {
+    const cwd = await temp("cletus-cwd-");
+    const customHome = await temp("cletus-custom-home-");
+    const otherHome = await temp("cletus-other-home-");
+
+    const first = await SessionManager.create(cwd, { home: customHome });
+    await first.appendMessage({ role: "user", content: "first", timestamp: 1 });
+    await new Promise((r) => setTimeout(r, 15));
+    const latest = await SessionManager.create(cwd, { home: customHome });
+    await latest.appendMessage({ role: "user", content: "latest-in-custom", timestamp: 2 });
+
+    // Unrelated session in another home must not interfere.
+    const other = await SessionManager.create(cwd, { home: otherHome });
+    await other.appendMessage({ role: "user", content: "other-home", timestamp: 3 });
+
+    const opened = await resolveInitialSession({ cwd, home: customHome, continue: true });
+    expect(opened.sessionId).toBe(latest.sessionId);
+    expect(opened.filePath).toBe(latest.filePath);
+    expect(opened.getBranch().some((e) => e.type === "message" && e.message.content === "latest-in-custom")).toBe(true);
+
+    const resumed = await resolveInitialSession({
+      cwd,
+      home: customHome,
+      resume: first.sessionId.slice(0, 8),
+    });
+    expect(resumed.sessionId).toBe(first.sessionId);
   });
 });

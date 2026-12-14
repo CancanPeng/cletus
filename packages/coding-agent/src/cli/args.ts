@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { ConfigError } from "../config.js";
 
 declare const __CLETUS_VERSION__: string | undefined;
 // Injected by scripts/bundle.mjs; the literal keeps unbundled runs working.
@@ -117,4 +118,64 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     help: parsed.values.help === true,
     prompt: parsed.positionals.join(" ").trim(),
   };
+}
+
+export function isParseArgsError(error: unknown): error is Error & { code: string } {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    typeof (error as { code?: unknown }).code === "string" &&
+    (error as { code: string }).code.startsWith("ERR_PARSE_ARGS_")
+  );
+}
+
+/** Map CLI errors to exit codes: usage/config/parseArgs errors -> 2, runtime errors -> 1. */
+export function exitCodeForError(error: unknown): number {
+  return error instanceof ConfigError || isParseArgsError(error) ? 2 : 1;
+}
+
+export function parseMaxTurns(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const turns = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
+  if (!Number.isFinite(turns) || turns < 1) {
+    throw new ConfigError("--max-turns must be a positive number");
+  }
+  return Math.floor(turns);
+}
+
+export type ExecutionModeInput = {
+  print: boolean;
+  json: boolean;
+  prompt: string;
+  stdinIsTTY: boolean;
+  stdoutIsTTY: boolean;
+};
+
+/**
+ * Determine whether the CLI should run in print or interactive TUI mode,
+ * validating required prompt / TTY preconditions before any session file is created.
+ */
+export function validateExecutionMode(opts: ExecutionModeInput): "print" | "tui" {
+  const interactive =
+    Boolean(opts.stdinIsTTY && opts.stdoutIsTTY) && !opts.print && !opts.json;
+  const isPrint = Boolean(opts.json || opts.print || (!opts.stdoutIsTTY && opts.prompt));
+  if (isPrint) {
+    if (!opts.prompt) {
+      throw new ConfigError(
+        opts.stdinIsTTY
+          ? 'No prompt provided. Pass a prompt argument (e.g. cletus -p "your prompt").'
+          : "No prompt and stdin is not a TTY",
+      );
+    }
+    return "print";
+  }
+  if (!interactive) {
+    throw new ConfigError(
+      opts.prompt
+        ? "Interactive TUI requires a TTY on stdin and stdout (use -p/--print for non-interactive mode)"
+        : "No prompt and stdin is not a TTY",
+    );
+  }
+  return "tui";
 }
