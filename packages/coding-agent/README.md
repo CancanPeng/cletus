@@ -10,7 +10,17 @@ npm i -g @cletusstar/cletus
 npx @cletusstar/cletus
 ```
 
-Requires Node >= 26.4 on macOS or Linux. The TUI uses OpenTUI, which needs the FFI flag; the installed `cletus` shebang adds it automatically. When running the build directly, use `node --experimental-ffi packages/coding-agent/dist/cli.js`.
+Requires Node >= 26.4 on macOS or Linux. The interactive TUI uses OpenTUI, which needs `--experimental-ffi` (non-TUI invocations such as `--version`, `--help`, `-p`, and subcommands lazy-load `@opentui/core`).
+
+The installed `cletus` binary uses a `#!/usr/bin/env -S node --disable-warning=ExperimentalWarning --experimental-ffi` shebang, which requires macOS or GNU coreutils >= 8.30. On systems where `env -S` is not supported (for example Alpine Linux / BusyBox or older coreutils), invoke it explicitly with Node:
+
+```bash
+node --disable-warning=ExperimentalWarning --experimental-ffi "$(which cletus)"
+```
+
+When running the workspace build directly, use `node --experimental-ffi packages/coding-agent/dist/cli.js`.
+
+`@cletusstar/cletus` is published as a CLI-only package (`packages/coding-agent/src/index.ts` is an internal monorepo barrel, not a public library entrypoint).
 
 ## First run
 
@@ -54,7 +64,7 @@ Override the batch size per run with `--max-turns <n>`. Subagents get a hard 30-
 
 ## Permissions
 
-Read tools are confined to the working directory plus configured skill/prompt roots. Writes and command execution require confirmation. `--yolo` disables confirmations; use it only in trusted workspaces. Non-interactive `-p`/`--json` runs deny writes and commands unless `--yolo` is passed.
+Read tools are confined to the working directory plus configured skill/prompt roots. Writes and command execution require confirmation. `--yolo` disables confirmations; use it only in trusted workspaces. Non-interactive `-p`/`--json` runs deny writes and commands unless `--yolo` is passed or the write path matches the persistent allowlist below.
 
 Persistent write allowlist (glob patterns relative to the current cwd):
 
@@ -88,7 +98,7 @@ Bash stdout/stderr streams into the tool card while the command runs (up to ever
 | Mouse wheel | scroll transcript; auto-follow pauses when scrolled up |
 | Mouse selection | releasing the left button copies the selected text |
 | Cmd+C / Ctrl+Shift+C | copy selected text, or the whole input if nothing is selected |
-| Cmd+V / Ctrl+Shift+V / Ctrl+V | paste from the host clipboard |
+| Cmd+V / Ctrl+Shift+V / Ctrl+V | paste text or an image (png/jpeg, ≤5MB) from the host clipboard |
 | Tab | complete slash command |
 | Up/Down | history (empty input) |
 
@@ -100,9 +110,17 @@ Override bindings in `~/.cletus/config.json` under `tui.keybindings`, for exampl
 
 Keybinding changes apply on the next launch. `/theme` switches and persists immediately.
 
+## Images
+
+Paste a screenshot with the paste key: it is saved next to the session file and a `[图片 #N]` placeholder appears in the input. Send it with your question; up to 10 images per message, 5MB each. Images are stored as file references in the session log, so `/resume` keeps them.
+
+Known limits: images are re-sent with the full history on every turn, so many large screenshots across many turns can hit the provider's request size limit (~32MB on Anthropic); use `/compact` or `/new` when that happens. Models marked `"supportsImages": false` in `~/.cletus/config.json` get a text placeholder instead of the image.
+
+The `read` tool also sees images: reading a `.png` or `.jpeg` returns the picture to the model along with a one-line summary (format, pixel size, absolute path), so it can inspect a screenshot in your project without you pasting it. Files are detected by content, not extension. The 5MB per-image limit applies here too, and images over it are rejected rather than truncated. Non-vision models get the summary plus an ignored-image placeholder.
+
 ## Status bar
 
-Icons: `◆` app, `◈` model, `⌂` cwd, `⎇` git branch, `▣` session, `✓` ready, `▤` context usage, `◷` last duration, `≡` queued, `▲` YOLO, `⚑` permission, `❖` skills manager.
+Icons (unicode preset shown; the default `nerd` preset uses Nerd Font glyphs): `◈` model, `⌂` cwd, `⎇` git branch, `✓` ready, `◷` duration, `▤` context usage, `≡` queued, `▲` YOLO, `⚑` permission, `❖` skills manager.
 
 Symbol presets:
 
@@ -129,12 +147,31 @@ Configure in `~/.cletus/config.json`:
 
 Type `/` to open the command palette; use Up/Down, then Enter or Tab to insert a command. `Enter` on a complete command such as `/quit` runs it immediately.
 
-`/help`, `/quit`, `/new`, `/resume`, `/compact`, `/context`, `/model`, `/theme`, `/symbols`, `/keys`, `/skills`, `/permissions`, `/yolo`, `/verbose`, `/thinking`, `/mcp`, `/reload`, plus each user-invocable skill by its own name (for example `/using-git-worktrees`) and prompt templates from `~/.cletus/prompts` and `.cletus/prompts`.
+`/help`, `/quit`, `/new`, `/resume`, `/fork`, `/compact`, `/context`, `/model`, `/theme`, `/symbols`, `/keys`, `/skills`, `/permissions`, `/yolo`, `/verbose`, `/thinking`, `/mcp`, `/reload`, plus each user-invocable skill by its own name (for example `/using-git-worktrees`) and prompt templates from `~/.cletus/prompts` and `.cletus/prompts`.
 
-`/context` reports the current session: context window usage, cumulative input/output/total tokens across all model calls (including compacted history), and prompt-cache stats — hit (cache read), miss (uncached input), write, and hit rate.
+`/context` reports the current session: context window usage, cumulative input/output/total tokens across all model calls (including compacted history), and prompt-cache stats — hit (cache read), miss (uncached input), write, and hit rate. OpenAI-style usage where cached tokens are included in the input count is normalized so hits are never double-counted.
 
-`/compact` shows an animated progress bar while summarizing (manually or automatically near the context limit), settling to the token reduction (e.g. `38k → 24k`) or an error.
+`/compact` summarizes older turns into a compact summary, keeping the recent tail. A forced compaction on a small session keeps only the last exchange. While it runs (manually or automatically near the context limit) an animated progress bar is shown, settling to the token reduction (e.g. `38k → 24k`) or an error.
 
+## Sessions
+
+`/new` opens a fresh session in the current directory, `/resume` lists the sessions recorded for it, and `/fork` branches an existing conversation. All three refuse to run while the agent is working.
+
+`/resume` restores the conversation into the transcript, not just into context, and marks the session you are already in with `current`. Sessions are per-directory, newest first. Non-interactive equivalents:
+
+```bash
+cletus --continue            # reopen the most recent session here
+cletus --resume <id|path>    # reopen a specific one (full id, unique short prefix, or file path)
+cletus sessions list         # ids to pass to --resume
+```
+
+## Forking
+
+`/fork` copies the current conversation into a new session file and switches to it, leaving the original untouched (`cletus --resume <id>` still reaches it).
+
+The picker lists the current position first, then each of your messages newest first. Choosing `Now` clones the whole branch; choosing an earlier message clones only what came before it, so the rest is dropped from the new session and the transcript rewinds to match. Tool calls are replayed with their results, and a call cut off by the fork point is shown as an error.
+
+Forking is refused while the agent is running.
 ## Skills
 
 `/skills` opens a tabbed popup manager (`Skills`, `Search`, `Install`). `Tab` / `Shift+Tab` switch tabs. Changes are saved immediately to `~/.cletus/config.json`.
@@ -168,7 +205,7 @@ cletus skills disable demo  # alias for off
 
 ## Parallel curl
 
-The built-in `curl` tool fetches up to 20 HTTP/HTTPS URLs with up to 8 concurrent `curl` processes. Each response is labeled with its URL and HTTP status; bodies are capped at 8 KB each. It requires confirmation unless `--yolo` is active.
+The built-in `curl` tool fetches up to 20 HTTP/HTTPS URLs with up to 8 concurrent `curl` processes. Each response is labeled with its URL and HTTP status; bodies are capped at 8,000 characters each. It requires confirmation unless `--yolo` is active.
 
 ## Web search
 
@@ -202,10 +239,29 @@ The tool supports `site:`, `-site:`, `filetype:` constraints and `recency` filte
 ## Project resources
 
 - `AGENTS.md` / `CLAUDE.md` (global and project) are injected into the system prompt.
-- Skills: `~/.cletus/skills`, `~/.agents/skills`, `~/.claude/skills`, plus `.cletus/skills`, `.agents/skills`, and `.claude/skills` in the project and ancestors.
-- Prompt templates: `~/.cletus/prompts/*.md`, `.cletus/prompts/*.md`.
+- Skills: `~/.cletus/skills`, `~/.agents/skills`, `~/.claude/skills` always load. Project skills (`.cletus/skills`, `.agents/skills`, `.claude/skills` in the project and ancestors) require project trust.
+- Prompt templates: `~/.cletus/prompts/*.md` always load; `.cletus/prompts/*.md` requires project trust.
 - Extensions: `~/.cletus/extensions/*.ts`, `.cletus/extensions/*.ts` (requires project trust).
-- MCP: `~/.cletus/mcp.json`, `.cletus/mcp.json`. Servers connect in the background, so the TUI opens immediately; `MCP ready` appears when tools are registered.
+- MCP: `~/.cletus/mcp.json`, `.cletus/mcp.json` (project servers require trust). Servers connect in the background, so the TUI opens immediately; `MCP ready` appears when tools are registered.
+
+Project trust is requested on first interactive run in a directory that has `.cletus` resources, or granted with `--trust`. Untrusted project resources are ignored, so a cloned repository cannot inject instructions, tools, or commands without your approval.
+
+## Development
+
+```bash
+pnpm build       # typecheck packages and bundle the CLI into packages/coding-agent/dist
+pnpm typecheck   # run tsc without overwriting the bundled dist/
+pnpm test        # run unit tests (Vitest forks pass --experimental-ffi automatically)
+pnpm test:e2e    # build and run offline E2E scripts against local fake provider servers
+```
+
+An optional PTY-based TUI end-to-end test (`scripts/e2e-new-session.py`) verifies `/new` status-bar reset in a real terminal emulator. Because it requires the external Python `pyte` package and a PTY, it is kept separate from `pnpm test:e2e`:
+
+```bash
+pip3 install pyte
+pnpm build
+python3 scripts/e2e-new-session.py
+```
 
 ## License
 

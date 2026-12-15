@@ -252,7 +252,7 @@ export class McpManager {
             ...(config.env ? { env: config.env } : {}),
             ...(config.cwd ? { cwd: config.cwd } : {}),
           });
-      client = new Client({ name: "cletus", version: "0.1.0" }, { capabilities: {} });
+      client = new Client({ name: "cletus", version: "0.2.0" }, { capabilities: {} });
 
       if (gen !== this.generation || controller.signal.aborted) {
         await closeConnection();

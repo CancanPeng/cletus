@@ -4,7 +4,7 @@ import { ConfigError } from "../config.js";
 declare const __CLETUS_VERSION__: string | undefined;
 // Injected by scripts/bundle.mjs; the literal keeps unbundled runs working.
 export const VERSION =
-  typeof __CLETUS_VERSION__ === "string" ? __CLETUS_VERSION__ : "0.1.0";
+  typeof __CLETUS_VERSION__ === "string" ? __CLETUS_VERSION__ : "0.2.0";
 
 export const BUILTIN_COMMANDS = [
   "help",

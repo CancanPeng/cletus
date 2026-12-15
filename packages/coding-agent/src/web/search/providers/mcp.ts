@@ -16,7 +16,7 @@ export async function callMcpTool(
     ...(signal ? { requestInit: { signal } } : {}),
   });
   const client = new Client(
-    { name: "cletus", version: "0.1.0" },
+    { name: "cletus", version: "0.2.0" },
     { capabilities: {} },
   );
   const onAbort = (): void => {
